@@ -29,23 +29,25 @@ half-finished change. All times are India time (IST, UTC+5:30): check with `TZ=A
        with step 4; mention "cause list not published by 23:30" in the report and e-mails are still sent.
      - exit 1: an error. Report it, and continue with step 4 without the cause list.
 
-4. **Read the three sheets** (after step 3, so the officers' latest entries are included). For each
-   ROLE in `DEO`, `ALO1`, `ALO2`: Google Sheets `get_values` with spreadsheetId `config.sheets[ROLE]`
-   and range `Cases!A:K`. Save the exact JSON result to `automation/in/raw_ROLE.json` (write it with
-   a script or the Write tool; do not retype it), then run
-   `node automation/sync.js ingest ROLE automation/in/raw_ROLE.json`.
-   If a read or an ingest fails (for example "the header row of the sheet was changed"), STOP: do not
-   build, write sheets or push.
+4. **Read the officers' Google Form responses** (after step 3, so the latest submissions are
+   included). The response sheet is `config.form_responses`. For each ROLE and tab:
+   `ALO1` = `ALO-1 responses`, `ALO2` = `ALO-2 responses`, `DEO` = `DEO responses`:
+   Google Sheets `get_values` with range `'<tab>'!A:E`. Save the exact JSON result to
+   `automation/in/forms_ROLE.json` (write it with a script or the Write tool; never retype it; if the
+   result is too large for the tool output, export the spreadsheet with Drive `download_file_content`
+   as xlsx and convert that tab with the xlsx package), then run
+   `node automation/sync.js forms ROLE automation/in/forms_ROLE.json`.
+   If a read or this command fails, STOP: do not build or push. Only rows added since the last run are
+   applied (the count is kept in `automation/state/forms.json`). The officers' old Google Sheets are no
+   longer read or written.
 
 5. **Build.** `CC_EMAILS='<json>' node automation/sync.js build [--excel <EXCEL>]`; pass `--excel`
    when step 2 downloaded a file. Then read `automation/out/summary.json`. If build fails (for
    example "codes were cleared in the sheet at once"), STOP and report the message. After a
    successful build with a NEW Excel, run `node automation/sync.js excel-seen <id> <modifiedTime>`.
 
-6. **Write the sheets.** For each ROLE: read `automation/out/sheet_ROLE.json`; Google Sheets
-   `batch_clear_values` with ranges `[clear]`, then `update_values` with its `range` and `values`
-   exactly as in the file (a large sheet may be written in two consecutive row ranges); then
-   `node automation/sync.js confirm ROLE`. Never touch the "How to fill" tab or formatting.
+6. **Sheets.** Skip: the officer sheets are no longer updated (officers use the Google Forms; the
+   forms' case lists are refreshed by the owner's Apps Script every day at 7 PM).
 
 7. **Publish.** `git add -A data.json cases-info.json history automation && git commit -m "<summary.commitMessage>"`
    (skip if nothing changed) and `git push origin HEAD:main`. If the push is rejected because
@@ -56,6 +58,6 @@ half-finished change. All times are India time (IST, UTC+5:30): check with `TZ=A
    recipients. Officers who share one address get one e-mail per role, as the files say.
 
 9. **Report** in Telugu, 3–6 short lines: the cause list added (date, our cases, new cases) or why
-   not, Excel used (or "no new Excel"), changes applied per officer, cases added by ALO-1, hearings
+   not, Excel used (or "no new Excel"), form responses applied per officer (summary.forms), unknown case numbers (summary.unknown), cases added by ALO-1, hearings
    tomorrow and in the next 7 days, sheet rows, e-mails sent (with the time), and any problem. If the
    newest Excel in the inbox is more than a day old, remind the owner to upload today's.

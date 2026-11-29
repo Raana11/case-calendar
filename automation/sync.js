@@ -73,6 +73,24 @@ function ingest(role, file) {
   console.log(`${role}: ${Object.keys(out).length} rows read`);
 }
 
+/* ---------- forms: Google Form responses (get_values JSON of one response tab) -> in/forms_ROLE.json ---------- */
+// the response sheet is en_US: "11/29/2026 21:05:03" and "12/5/2026" are month/day/year
+const mdy = v => { const t = String(v || "").trim(); let m = t.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if (m) return `${m[3]}-${pad(+m[1])}-${pad(+m[2])}`; m = t.match(/^(\d{4})-(\d{2})-(\d{2})/); return m ? m[0] : ""; };
+const FORM_TABS = { ALO1: "ALO-1 responses", ALO2: "ALO-2 responses", DEO: "DEO responses" };
+const D_LABELS = { D1: "Affidavit uploaded", D2: "Papers awaited", D3: "Section assigned", D4: "Not an Endowments case",
+  D5: "Case data updated", D6: "Case status updated" };
+function forms(role, file) {
+  if (!FORM_TABS[role]) throw new Error("Unknown role " + role);
+  const raw = fs.readFileSync(file, "utf8").trim(), j = raw ? JSON.parse(raw) : {};
+  const values = Array.isArray(j) ? j : (j.values || []);
+  const header = (values[0] || []).map(h => String(h).trim());
+  if (header[0] !== "Timestamp" || header[1] !== "Case number")
+    throw new Error(`${role}: the response tab "${FORM_TABS[role]}" does not start with Timestamp | Case number; nothing was applied.`);
+  writeJson(path.join(IN, `forms_${role}.json`), { header, rows: values.slice(1) });
+  console.log(`${role}: ${values.length - 1} form responses read`);
+}
+
 /* ---------- Excel ---------- */
 function readExcel(file) {
   const XLSX = require("xlsx");
@@ -145,6 +163,41 @@ function build(excel) {
       throw new Error(`${role}: ${cleared} codes were cleared in the sheet at once. This looks like an accident, so nothing was written. Check the sheet (Version history) and run again.`);
   }
 
+  // 2b. Google Form responses -> data.json (only rows added since the last run; responses are append-only)
+  const formState = readJson(path.join(STATE, "forms.json"), {}), formStateNew = { ...formState };
+  summary.forms = {};
+  for (const role of Object.keys(FORM_TABS)) {
+    const f = readJson(path.join(IN, `forms_${role}.json`), null);
+    if (!f) continue;
+    const done = formState[role] || 0;
+    if (f.rows.length < done) { summary.forms[role] = `rows went down from ${done} to ${f.rows.length}; nothing applied`; formStateNew[role] = f.rows.length; continue; }
+    const col = re => f.header.findIndex(h => re.test(h));
+    const iCase = 1, iCode = col(/happened in court|status at gp|action taken/i), iNext = col(/next hearing/i), iRem = col(/remark/i);
+    let n = 0;
+    for (const row of f.rows.slice(done)) {
+      const caseNo = normCaseNo(String(row[iCase] || "").split(/\s{2,}|\s+\(/)[0]);
+      const k = E.keyOf(caseNo), c = cases.get(k);
+      if (!caseNo || !c) { summary.unknown.push(`${role} form: ${row[iCase] || "(blank)"}`); continue; }
+      const cd = (String(row[iCode] || "").toUpperCase().match(/^\s*([CGD][1-7])\b/) || [])[1] || "";
+      const rem = String(row[iRem] || "").trim(), when = String(row[0] || "");
+      const st = { ...(status[k] || {}) };
+      if (/^C[1-6]$/.test(cd)) st.C = cd;
+      if (/^G[1-6]$/.test(cd)) st.G = cd;
+      if (/^D[1-6]$/.test(cd)) st.D = cd;
+      if (role === "ALO1") {
+        const nd = mdy(row[iNext]);
+        if (nd) { st.nd = nd; if (!c.ds.includes(nd)) { c.ds.push(nd); c.ds.sort(); } c.d = c.ds[c.ds.length - 1]; }
+      }
+      const what = /^D[1-6]$/.test(cd) ? `${cd} ${D_LABELS[cd]}` : cd === "G7" ? "Other" : "";
+      const wi = mdy(when) || today, dm = `${wi.slice(8, 10)}-${wi.slice(5, 7)}`;
+      if (rem || what) st.note = `${dm} ${ROLES[role].title.split(" ")[0]}: ${[what, rem].filter(Boolean).join(" – ")}`;
+      st.at = now; status[k] = st; n++;
+    }
+    summary.forms[role] = n; formStateNew[role] = f.rows.length;
+  }
+  // committed together with data.json; a run that does not push leaves GitHub (and so the next run) unchanged
+  if (JSON.stringify(formStateNew) !== JSON.stringify(formState)) writeJson(path.join(STATE, "forms.json"), formStateNew, true);
+
   // 3. which cases each sheet shows
   const ds = c => c.ds || [];
   const inWin = (c, lo, hi) => ds(c).some(x => x >= lo && x <= hi);
@@ -199,6 +252,7 @@ function build(excel) {
   summary.commitMessage = "Auto sync " + today + ": " + [
     summary.excel && `endowmentsinfo ${summary.excel.cases} cases`,
     Object.entries(summary.applied).filter(([, n]) => n).map(([r, n]) => `${r} ${n}`).join(", "),
+    Object.entries(summary.forms || {}).filter(([, n]) => +n).map(([r, n]) => `${r} form ${n}`).join(", "),
     summary.added.length && `${summary.added.length} cases added by ALO-1`].filter(Boolean).join("; ");
   writeJson(path.join(OUT, "summary.json"), summary, true);
   console.log(JSON.stringify(summary, null, 1));
@@ -208,7 +262,8 @@ function mail(role, R, to, list, status, today) {
   const hi = addDays(today, 7), tom = addDays(today, 1);
   const up = list.filter(c => (c.ds || []).some(x => x >= today && x <= hi));
   const pending = up.filter(c => !(status[c.k] || {})[R.code]);
-  const link = `https://docs.google.com/spreadsheets/d/${CFG.sheets[role]}/edit`;
+  const form = (CFG.forms || {})[role];
+  const link = form || `https://docs.google.com/spreadsheets/d/${CFG.sheets[role]}/edit`;
   const date = c => (c.ds || []).find(x => x >= today) || "";
   const rows = up.map(c => `<tr><td>${dmy(date(c))}</td><td>${esc(c.n)}</td><td>${esc(c.s)}</td><td>${esc(c.ct)}</td><td>${esc(c.sub || "")}</td><td>${(status[c.k] || {})[R.code] || ""}</td></tr>`).join("");
   const table = up.length ? `<table border="1" cellpadding="4" cellspacing="0" style="border-collapse:collapse;font-size:13px"><tr style="background:#7a2e1d;color:#fff"><th>Date</th><th>Case No</th><th>Sec</th><th>Court</th><th>Temple</th><th>${R.code} code</th></tr>${rows}</table>` : "<p>No hearings in the next 7 days.</p>";
@@ -221,9 +276,9 @@ function mail(role, R, to, list, status, today) {
   return {
     to,
     subject: `Court cases ${dmy(today)}: ${up.length} in next 7 days (tomorrow ${nTom}), ${pending.length} need your update`,
-    htmlBody: `<p>Dear ${R.title},</p><p>Cases listed in the next 7 days: <b>${up.length}</b> (tomorrow: <b>${nTom}</b>). Your update (${R.ask}) is pending for <b>${pending.length}</b> of them.</p>${table}${extra}<p>Please fill the yellow columns in your sheet: <a href="${link}">${link}</a></p><p>Team app: <a href="${CFG.app}">${CFG.app}</a>. Your entries reach the app at the next sync (8 AM and 6 PM).</p><p style="color:#888;font-size:12px">Automatic message from the Endowments Court Case Calendar.</p>`,
+    htmlBody: `<p>Dear ${R.title},</p><p>Cases listed in the next 7 days: <b>${up.length}</b> (tomorrow: <b>${nTom}</b>). Your update (${R.ask}) is pending for <b>${pending.length}</b> of them.</p>${table}${extra}<p>${form ? "Please submit each case in your Google Form (pick the case number, choose the option, Submit; then \"Submit another response\")" : "Please fill the yellow columns in your sheet"}: <a href="${link}">${link}</a></p><p>Team app: <a href="${CFG.app}">${CFG.app}</a>. Your entries reach the app at the next sync (8 AM and 6 PM).</p><p style="color:#888;font-size:12px">Automatic message from the Endowments Court Case Calendar.</p>`,
     body: `Cases in the next 7 days: ${up.length} (tomorrow ${nTom}). Pending your update: ${pending.length}.\n` +
-      up.map(c => `${dmy(date(c))}  ${c.n}  Sec ${c.s || "-"}  ${c.ct || ""}`).join("\n") + `\n\nYour sheet: ${link}\nTeam app: ${CFG.app}`,
+      up.map(c => `${dmy(date(c))}  ${c.n}  Sec ${c.s || "-"}  ${c.ct || ""}`).join("\n") + `\n\n${form ? "Your form" : "Your sheet"}: ${link}\nTeam app: ${CFG.app}`,
   };
 }
 
@@ -262,9 +317,10 @@ function confirm(role) {
 
 const [cmd, a1, a2] = process.argv.slice(2);
 if (cmd === "ingest" && a1 && a2) ingest(a1.toUpperCase(), a2);
+else if (cmd === "forms" && a1 && a2) forms(a1.toUpperCase(), a2);
 else if (cmd === "confirm" && a1) confirm(a1.toUpperCase());
 else if (cmd === "excel-seen" && a1 && a2) { writeJson(path.join(STATE, "excel.json"), { id: a1, modifiedTime: a2 }, true); console.log("excel recorded"); }
 else if (cmd === "excel-last") console.log(JSON.stringify(readJson(path.join(STATE, "excel.json"), {})));
 else if (cmd === "causelist" && a1 && a2) causelist(a1, a2).catch(e => { console.error(e.stack || e); process.exit(1); });
 else if (cmd === "build") { const i = process.argv.indexOf("--excel"); build(i > 0 ? process.argv[i + 1] : null); }
-else { console.error("usage: sync.js ingest ROLE FILE | build [--excel FILE] | causelist PDF EXCEL | confirm ROLE | excel-seen ID MODIFIED | excel-last"); process.exit(1); }
+else { console.error("usage: sync.js ingest ROLE FILE | forms ROLE FILE | build [--excel FILE] | causelist PDF EXCEL | confirm ROLE | excel-seen ID MODIFIED | excel-last"); process.exit(1); }
