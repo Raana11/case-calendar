@@ -214,6 +214,8 @@ function build(excel) {
   const nextOrLast = c => ds(c).find(x => x >= today) || ds(c)[ds(c).length - 1] || "";
   fs.rmSync(OUT, { recursive: true, force: true }); fs.mkdirSync(OUT, { recursive: true });
   const emails = process.env.CC_EMAILS ? JSON.parse(process.env.CC_EMAILS) : {};
+  // the day the e-mails are about: the newest cause list (next court day), else tomorrow
+  const clDay = (data.meta || {}).causeListDate || "", nextDay = clDay > today ? clDay : addDays(today, 1);
   for (const [role, R] of Object.entries(ROLES)) {
     const cur = readJson(path.join(IN, `${role}_sheet.json`), {});
     const list = [...cases.values()].filter(c => pick[role](c) || (cur[c.k] && R.inputs.some(col => cur[c.k][col])))
@@ -234,7 +236,7 @@ function build(excel) {
     summary.sheetRows[role] = rows.length;
     const to = [].concat(emails[role] || []).filter(Boolean);
     const cc = [].concat(emails.cc || []).filter(x => x && !to.includes(x));
-    if (to.length) { writeJson(path.join(OUT, `email_${role}.json`), { ...mail(role, R, to, list, status, today), cc }); summary.emails.push(role); }
+    if (to.length) { writeJson(path.join(OUT, `email_${role}.json`), { ...mail(role, R, to, list, status, today, nextDay), cc }); summary.emails.push(role); }
   }
 
   // 4. write data.json (backup first) only if something changed
@@ -258,30 +260,44 @@ function build(excel) {
   console.log(JSON.stringify(summary, null, 1));
 }
 
-function mail(role, R, to, list, status, today) {
-  const hi = addDays(today, 7), tom = addDays(today, 1);
-  const up = list.filter(c => (c.ds || []).some(x => x >= today && x <= hi));
+function mail(role, R, to, list, status, today, next) {
+  next = next || addDays(today, 1);
+  const hi = addDays(today, 7);
   const FORM_ASK = { ALO1: ["C", "court result and next hearing date", "ALO-1 (Court)"], ALO2: ["G", "GP office status", "ALO-2 (GP office)"],
     DEO: ["D", "endowmentsinfo action", "High Court DEO (endowmentsinfo)"] };
-  const [cc, ask, title] = (CFG.forms || {})[role] ? FORM_ASK[role] : [R.code, R.ask, R.title];
-  const pending = up.filter(c => !(status[c.k] || {})[cc]);
   const form = (CFG.forms || {})[role];
+  const [cc, ask, title] = form ? FORM_ASK[role] : [R.code, R.ask, R.title];
   const link = form || `https://docs.google.com/spreadsheets/d/${CFG.sheets[role]}/edit`;
-  const date = c => (c.ds || []).find(x => x >= today) || "";
-  const rows = up.map(c => `<tr><td>${dmy(date(c))}</td><td>${esc(c.n)}</td><td>${esc(c.s)}</td><td>${esc(c.ct)}</td><td>${esc(c.sub || "")}</td><td>${(status[c.k] || {})[cc] || ""}</td></tr>`).join("");
-  const table = up.length ? `<table border="1" cellpadding="4" cellspacing="0" style="border-collapse:collapse;font-size:13px"><tr style="background:#7a2e1d;color:#fff"><th>Date</th><th>Case No</th><th>Sec</th><th>Court</th><th>Temple</th><th>${cc} code</th></tr>${rows}</table>` : "<p>No hearings in the next 7 days.</p>";
+  const on = (c, d) => (c.ds || []).includes(d);
+  const date = c => (c.ds || []).find(x => x > next && x <= hi) || "";
+  const num = s => { const m = String(s || "").match(/Court (\d+)(?: · Item (\d+)(?:\.(\d+))?)?/); return m ? [+m[1], +(m[2] || 0), +(m[3] || 0)] : [999, 0, 0]; };
+  const byCourt = (a, b) => { const x = num(a.ct), y = num(b.ct); return x[0] - y[0] || x[1] - y[1] || x[2] - y[2] || a.n.localeCompare(b.n); };
+  const first = list.filter(c => on(c, next)).sort(byCourt);
+  const later = list.filter(c => !on(c, next) && date(c)).sort((a, b) => date(a).localeCompare(date(b)) || byCourt(a, b));
+  const pending = first.filter(c => !(status[c.k] || {})[cc]);
+  const head = `<tr style="background:#7a2e1d;color:#fff"><th>#</th><th>Date</th><th>Case No</th><th>Sec</th><th>Court · Item</th><th>Temple</th><th>${cc} code</th><th>Last remark</th></tr>`;
+  const row = (c, i, d) => `<tr><td>${i + 1}</td><td>${dmy(d)}</td><td>${esc(c.n)}</td><td>${esc(c.s)}</td><td>${esc(c.ct)}</td><td>${esc(c.sub || "")}</td><td>${(status[c.k] || {})[cc] || ""}</td><td>${esc((status[c.k] || {}).note || "")}</td></tr>`;
+  const tbl = (arr, d) => `<table border="1" cellpadding="4" cellspacing="0" style="border-collapse:collapse;font-size:13px">${head}${arr.map((c, i) => row(c, i, d ? d : date(c))).join("")}</table>`;
+  const isTom = next === addDays(today, 1), dd = dmy(next).slice(0, 5);
+  const label = isTom ? `రేపు (${dd})` : `${dd} న`;
   let extra = "";
   if (role === "ALO1") {
     const nodate = list.filter(c => !(c.ds || []).some(x => x >= today));
     if (nodate.length) extra = `<p>Heard recently with <b>no next hearing date</b> yet (${nodate.length}): ${nodate.map(c => esc(c.n)).join(", ")}</p>`;
   }
-  const nTom = up.filter(c => (c.ds || []).includes(tom)).length;
   return {
     to,
-    subject: `Court cases ${dmy(today)}: ${up.length} in next 7 days (tomorrow ${nTom}), ${pending.length} need your update`,
-    htmlBody: `<p>Dear ${title},</p><p>Cases listed in the next 7 days: <b>${up.length}</b> (tomorrow: <b>${nTom}</b>). Your update (${ask}) is pending for <b>${pending.length}</b> of them.</p>${table}${extra}<p>${form ? "Please submit each case in your Google Form (pick the case number, choose the option, Submit; then \"Submit another response\")" : "Please fill the yellow columns in your sheet"}: <a href="${link}">${link}</a></p><p>Team app: <a href="${CFG.app}">${CFG.app}</a>. Your entries reach the app at the next sync (8 AM, and at night after the High Court cause list).</p><p style="color:#888;font-size:12px">Automatic message from the Endowments Court Case Calendar.</p>`,
-    body: `Cases in the next 7 days: ${up.length} (tomorrow ${nTom}). Pending your update: ${pending.length}.\n` +
-      up.map(c => `${dmy(date(c))}  ${c.n}  Sec ${c.s || "-"}  ${c.ct || ""}`).join("\n") + `\n\n${form ? "Your form" : "Your sheet"}: ${link}\nTeam app: ${CFG.app}`,
+    subject: `${label} ${first.length} కేసులు – Court cases for ${dmy(next)}: ${first.length} (${pending.length} need your update)`,
+    htmlBody: `<p>Dear ${title},</p>` +
+      `<h3 style="color:#7a2e1d">${label}: ${first.length} కేసులు / Cases listed on ${dmy(next)}: ${first.length}</h3>` +
+      (first.length ? `<p>Your update (${ask}) is pending for <b>${pending.length}</b> of them.</p>${tbl(first, next)}` : "<p>No cases listed for you on that day.</p>") +
+      (later.length ? `<h3>Later this week (${later.length})</h3>${tbl(later)}` : "") + extra +
+      `<p>${form ? "After the hearing, submit each case in your Google Form (pick the case number, choose the option, Submit; then \"Submit another response\")" : "Please fill the yellow columns in your sheet"}: <a href="${link}">${link}</a></p>` +
+      `<p>Team app: <a href="${CFG.app}">${CFG.app}</a>. Your entries reach the app at the next sync (8 AM, and at night after the High Court cause list).</p><p style="color:#888;font-size:12px">Automatic message from the Endowments Court Case Calendar, sent when the High Court cause list is published.</p>`,
+    body: `${label} ${first.length} కేసులు / Cases on ${dmy(next)}: ${first.length} (pending your update: ${pending.length})\n` +
+      first.map((c, i) => `${i + 1}. ${c.n}  Sec ${c.s || "-"}  ${c.ct || ""}`).join("\n") +
+      (later.length ? `\n\nLater this week (${later.length}):\n` + later.map(c => `${dmy(date(c))}  ${c.n}  Sec ${c.s || "-"}  ${c.ct || ""}`).join("\n") : "") +
+      `\n\n${form ? "Your form" : "Your sheet"}: ${link}\nTeam app: ${CFG.app}`,
   };
 }
 
