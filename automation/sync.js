@@ -261,12 +261,15 @@ function build(excel) {
 function mail(role, R, to, list, status, today) {
   const hi = addDays(today, 7), tom = addDays(today, 1);
   const up = list.filter(c => (c.ds || []).some(x => x >= today && x <= hi));
-  const pending = up.filter(c => !(status[c.k] || {})[R.code]);
+  const FORM_ASK = { ALO1: ["C", "court result and next hearing date", "ALO-1 (Court)"], ALO2: ["G", "GP office status", "ALO-2 (GP office)"],
+    DEO: ["D", "endowmentsinfo action", "High Court DEO (endowmentsinfo)"] };
+  const [cc, ask, title] = (CFG.forms || {})[role] ? FORM_ASK[role] : [R.code, R.ask, R.title];
+  const pending = up.filter(c => !(status[c.k] || {})[cc]);
   const form = (CFG.forms || {})[role];
   const link = form || `https://docs.google.com/spreadsheets/d/${CFG.sheets[role]}/edit`;
   const date = c => (c.ds || []).find(x => x >= today) || "";
-  const rows = up.map(c => `<tr><td>${dmy(date(c))}</td><td>${esc(c.n)}</td><td>${esc(c.s)}</td><td>${esc(c.ct)}</td><td>${esc(c.sub || "")}</td><td>${(status[c.k] || {})[R.code] || ""}</td></tr>`).join("");
-  const table = up.length ? `<table border="1" cellpadding="4" cellspacing="0" style="border-collapse:collapse;font-size:13px"><tr style="background:#7a2e1d;color:#fff"><th>Date</th><th>Case No</th><th>Sec</th><th>Court</th><th>Temple</th><th>${R.code} code</th></tr>${rows}</table>` : "<p>No hearings in the next 7 days.</p>";
+  const rows = up.map(c => `<tr><td>${dmy(date(c))}</td><td>${esc(c.n)}</td><td>${esc(c.s)}</td><td>${esc(c.ct)}</td><td>${esc(c.sub || "")}</td><td>${(status[c.k] || {})[cc] || ""}</td></tr>`).join("");
+  const table = up.length ? `<table border="1" cellpadding="4" cellspacing="0" style="border-collapse:collapse;font-size:13px"><tr style="background:#7a2e1d;color:#fff"><th>Date</th><th>Case No</th><th>Sec</th><th>Court</th><th>Temple</th><th>${cc} code</th></tr>${rows}</table>` : "<p>No hearings in the next 7 days.</p>";
   let extra = "";
   if (role === "ALO1") {
     const nodate = list.filter(c => !(c.ds || []).some(x => x >= today));
@@ -276,7 +279,7 @@ function mail(role, R, to, list, status, today) {
   return {
     to,
     subject: `Court cases ${dmy(today)}: ${up.length} in next 7 days (tomorrow ${nTom}), ${pending.length} need your update`,
-    htmlBody: `<p>Dear ${R.title},</p><p>Cases listed in the next 7 days: <b>${up.length}</b> (tomorrow: <b>${nTom}</b>). Your update (${R.ask}) is pending for <b>${pending.length}</b> of them.</p>${table}${extra}<p>${form ? "Please submit each case in your Google Form (pick the case number, choose the option, Submit; then \"Submit another response\")" : "Please fill the yellow columns in your sheet"}: <a href="${link}">${link}</a></p><p>Team app: <a href="${CFG.app}">${CFG.app}</a>. Your entries reach the app at the next sync (8 AM and 6 PM).</p><p style="color:#888;font-size:12px">Automatic message from the Endowments Court Case Calendar.</p>`,
+    htmlBody: `<p>Dear ${title},</p><p>Cases listed in the next 7 days: <b>${up.length}</b> (tomorrow: <b>${nTom}</b>). Your update (${ask}) is pending for <b>${pending.length}</b> of them.</p>${table}${extra}<p>${form ? "Please submit each case in your Google Form (pick the case number, choose the option, Submit; then \"Submit another response\")" : "Please fill the yellow columns in your sheet"}: <a href="${link}">${link}</a></p><p>Team app: <a href="${CFG.app}">${CFG.app}</a>. Your entries reach the app at the next sync (8 AM, and at night after the High Court cause list).</p><p style="color:#888;font-size:12px">Automatic message from the Endowments Court Case Calendar.</p>`,
     body: `Cases in the next 7 days: ${up.length} (tomorrow ${nTom}). Pending your update: ${pending.length}.\n` +
       up.map(c => `${dmy(date(c))}  ${c.n}  Sec ${c.s || "-"}  ${c.ct || ""}`).join("\n") + `\n\n${form ? "Your form" : "Your sheet"}: ${link}\nTeam app: ${CFG.app}`,
   };
