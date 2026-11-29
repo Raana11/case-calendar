@@ -4,8 +4,11 @@
    node automation/sync.js ingest ROLE FILE      save a Google Sheet read (get_values JSON) for ROLE
    node automation/sync.js build [--excel FILE]  apply officer edits to data.json, refresh cases-info.json
                                                  from the Excel (if given), write automation/out/*
+   node automation/sync.js causelist PDF EXCEL   add the next court day's High Court cause list to data.json
+                                                 (exit 2 = not yet published, exit 3 = already added)
    Officer e-mail addresses come from the CC_EMAILS environment variable (JSON, e.g.
-   {"ALO1":"a@x.com","ALO2":"b@x.com","DEO":"c@x.com"}) and are never written to the repo.
+   {"ALO1":"a@x.com","ALO2":"b@x.com","DEO":"c@x.com","cc":"owner@x.com"}) and are never written to the repo.
+   "cc" (optional) receives a copy of every officer e-mail.
 
    Roles and what they fill in their Google Sheet (tab "Cases"):
      DEO  -> S code (counter status)        ALO1 -> C code + Next hearing date (court)
@@ -177,7 +180,8 @@ function build(excel) {
     writeJson(path.join(OUT, `snapshot_${role}.json`), snap);   // moved to state/ by "confirm" once the sheet is written
     summary.sheetRows[role] = rows.length;
     const to = [].concat(emails[role] || []).filter(Boolean);
-    if (to.length) { writeJson(path.join(OUT, `email_${role}.json`), mail(role, R, to, list, status, today)); summary.emails.push(role); }
+    const cc = [].concat(emails.cc || []).filter(x => x && !to.includes(x));
+    if (to.length) { writeJson(path.join(OUT, `email_${role}.json`), { ...mail(role, R, to, list, status, today), cc }); summary.emails.push(role); }
   }
 
   // 4. write data.json (backup first) only if something changed
@@ -223,6 +227,32 @@ function mail(role, R, to, list, status, today) {
   };
 }
 
+/* ---------- causelist: High Court daily cause list PDF -> data.json (same merge as the Dashboard) ---------- */
+async function causelist(pdfFile, excelFile) {
+  const today = isoToday(), now = new Date().toISOString();
+  const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const pdf = await pdfjs.getDocument({ data: new Uint8Array(fs.readFileSync(pdfFile)), isEvalSupported: false, verbosity: 0 }).promise;
+  const cl = E.parseCauseList(await E.pdfToLines(pdf));
+  const dataPath = path.join(ROOT, "data.json"), original = fs.readFileSync(dataPath, "utf8"), old = JSON.parse(original);
+  const res = { today, causeListDate: cl.date, items: cl.items.length, lastAdded: (old.meta || {}).causeListDate || "" };
+  if (!cl.items.length || !cl.date || cl.date <= today) { res.result = "not yet published"; console.log(JSON.stringify(res)); process.exit(2); }
+  const days = new Set((old.cases || []).flatMap(c => c.ds || (c.d ? [c.d] : [])));
+  if (cl.date <= res.lastAdded || ((old.meta || {}).causeListDate === cl.date)) { res.result = "already added"; console.log(JSON.stringify(res)); process.exit(3); }
+  const ei = E.parseEndowmentsInfo(readExcel(excelFile));
+  const report = E.buildReport(cl, ei, { known: new Set((old.cases || []).map(c => c.n)) });
+  const merged = E.mergeData(old, report, ei, now);
+  const stamp = now.slice(0, 16).replace(/[-:]/g, "").replace("T", "_");
+  fs.mkdirSync(path.join(ROOT, "history"), { recursive: true });
+  fs.writeFileSync(path.join(ROOT, "history", `${stamp}_causelist.json`), original);
+  merged.data.meta = { ...old.meta, ...merged.data.meta, src: "Auto (aphc.gov.in cause list)", causeListDate: cl.date, files: { ...((old.meta || {}).files || {}), pdf: `aphc.gov.in cause list ${cl.date}` } };
+  writeJson(dataPath, merged.data);
+  Object.assign(res, { result: "added", listed: report.seg.listed.length, newCases: merged.added, updated: merged.updated,
+    toFile: report.seg.toFile.length, notInSite: report.seg.notInSite.length, contempt: report.seg.contempt.length,
+    ttd: report.seg.ttd.length, possible: report.seg.possible.length, hadDayBefore: days.has(cl.date) });
+  writeJson(path.join(IN, "causelist.json"), res, true);
+  console.log(JSON.stringify(res, null, 1));
+}
+
 // after the sheet for ROLE was rewritten from out/sheet_ROLE.json, remember what it now shows
 function confirm(role) {
   fs.mkdirSync(STATE, { recursive: true });
@@ -235,5 +265,6 @@ if (cmd === "ingest" && a1 && a2) ingest(a1.toUpperCase(), a2);
 else if (cmd === "confirm" && a1) confirm(a1.toUpperCase());
 else if (cmd === "excel-seen" && a1 && a2) { writeJson(path.join(STATE, "excel.json"), { id: a1, modifiedTime: a2 }, true); console.log("excel recorded"); }
 else if (cmd === "excel-last") console.log(JSON.stringify(readJson(path.join(STATE, "excel.json"), {})));
+else if (cmd === "causelist" && a1 && a2) causelist(a1, a2).catch(e => { console.error(e.stack || e); process.exit(1); });
 else if (cmd === "build") { const i = process.argv.indexOf("--excel"); build(i > 0 ? process.argv[i + 1] : null); }
-else { console.error("usage: sync.js ingest ROLE FILE | build [--excel FILE] | confirm ROLE | excel-seen ID MODIFIED | excel-last"); process.exit(1); }
+else { console.error("usage: sync.js ingest ROLE FILE | build [--excel FILE] | causelist PDF EXCEL | confirm ROLE | excel-seen ID MODIFIED | excel-last"); process.exit(1); }

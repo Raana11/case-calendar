@@ -1,1 +1,8 @@
-{ "name": "case-calendar-automation", "private": true, "dependencies": { "xlsx": "0.18.5" } }
+{
+  "name": "case-calendar-automation",
+  "private": true,
+  "dependencies": {
+    "xlsx": "0.18.5",
+    "pdfjs-dist": "4.10.38"
+  }
+}
