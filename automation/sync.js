@@ -216,6 +216,15 @@ function build(excel) {
   const emails = process.env.CC_EMAILS ? JSON.parse(process.env.CC_EMAILS) : {};
   // the day the e-mails are about: the newest cause list (next court day), else tomorrow
   const clDay = (data.meta || {}).causeListDate || "", nextDay = clDay > today ? clDay : addDays(today, 1);
+  // who gets which cause-list case (the same rule as the Google Forms' Apps Script); TTD never
+  const notTTD = c => c.s !== "TTD" && !/TTD|TIRUMALA TIRUPATI/i.test(c.sub || "");
+  const taskFor = {
+    ALO1: c => notTTD(c),
+    ALO2: c => notTTD(c) && (/NOT filed|blank/i.test(c.site || "") || ["S1", "S2"].includes((status[c.k] || {}).S) || (status[c.k] || {}).C === "C2"),
+    DEO: c => notTTD(c) && (/Not in endowmentsinfo|blank/i.test(c.site || "") || !c.s),
+  };
+  summary.causeListDay = clDay > today ? clDay : "";
+  summary.onCauseList = clDay > today ? [...cases.values()].filter(c => (c.cl || []).includes(clDay)).length : 0;
   for (const [role, R] of Object.entries(ROLES)) {
     const cur = readJson(path.join(IN, `${role}_sheet.json`), {});
     const list = [...cases.values()].filter(c => pick[role](c) || (cur[c.k] && R.inputs.some(col => cur[c.k][col])))
@@ -236,7 +245,10 @@ function build(excel) {
     summary.sheetRows[role] = rows.length;
     const to = [].concat(emails[role] || []).filter(Boolean);
     const cc = [].concat(emails.cc || []).filter(x => x && !to.includes(x));
-    if (to.length) { writeJson(path.join(OUT, `email_${role}.json`), { ...mail(role, R, to, list, status, today, nextDay), cc }); summary.emails.push(role); }
+    if (to.length && clDay === nextDay) {
+      const onList = [...cases.values()].filter(c => (c.cl || []).includes(nextDay) && taskFor[role](c));
+      writeJson(path.join(OUT, `email_${role}.json`), { ...mail(role, R, to, onList, status, today, nextDay), cc }); summary.emails.push(role);
+    }
   }
 
   // 4. write data.json (backup first) only if something changed
@@ -268,12 +280,11 @@ function mail(role, R, to, list, status, today, next) {
   const form = (CFG.forms || {})[role];
   const [cc, ask, title] = form ? FORM_ASK[role] : [R.code, R.ask, R.title];
   const link = form || `https://docs.google.com/spreadsheets/d/${CFG.sheets[role]}/edit`;
-  const on = (c, d) => (c.ds || []).includes(d);
+  const on = (c, d) => (c.cl || []).includes(d);
   const date = c => (c.ds || []).find(x => x > next && x <= hi) || "";
   const num = s => { const m = String(s || "").match(/Court (\d+)(?: · Item (\d+)(?:\.(\d+))?)?/); return m ? [+m[1], +(m[2] || 0), +(m[3] || 0)] : [999, 0, 0]; };
   const byCourt = (a, b) => { const x = num(a.ct), y = num(b.ct); return x[0] - y[0] || x[1] - y[1] || x[2] - y[2] || a.n.localeCompare(b.n); };
-  const first = list.filter(c => on(c, next)).sort(byCourt);
-  const later = list.filter(c => !on(c, next) && date(c)).sort((a, b) => date(a).localeCompare(date(b)) || byCourt(a, b));
+  const first = list.filter(c => on(c, next)).sort(byCourt), later = [];
   const pending = first.filter(c => !(status[c.k] || {})[cc]);
   const head = `<tr style="background:#7a2e1d;color:#fff"><th>#</th><th>Date</th><th>Case No</th><th>Sec</th><th>Court · Item</th><th>Temple</th><th>${cc} code</th><th>Last remark</th></tr>`;
   const row = (c, i, d) => `<tr><td>${i + 1}</td><td>${dmy(d)}</td><td>${esc(c.n)}</td><td>${esc(c.s)}</td><td>${esc(c.ct)}</td><td>${esc(c.sub || "")}</td><td>${(status[c.k] || {})[cc] || ""}</td><td>${esc((status[c.k] || {}).note || "")}</td></tr>`;
@@ -284,11 +295,11 @@ function mail(role, R, to, list, status, today, next) {
     to,
     subject: `${label} ${first.length} కేసులు – Court cases for ${dmy(next)}: ${first.length} (${pending.length} need your update)`,
     htmlBody: `<p>Dear ${title},</p>` +
-      `<h3 style="color:#7a2e1d">${label}: ${first.length} కేసులు / Cases listed on ${dmy(next)}: ${first.length}</h3>` +
+      `<h3 style="color:#7a2e1d">${label}: ${first.length} కేసులు / Cases in the High Court cause list for ${dmy(next)}: ${first.length}</h3>` +
       (first.length ? `<p>Your update (${ask}) is pending for <b>${pending.length}</b> of them.</p>${tbl(first, next)}` : "<p>No cases listed for you on that day.</p>") +
       (later.length ? `<h3>Later this week (${later.length})</h3>${tbl(later)}` : "") +
       `<p>${form ? "After the hearing, submit each case in your Google Form (pick the case number, choose the option, Submit; then \"Submit another response\")" : "Please fill the yellow columns in your sheet"}: <a href="${link}">${link}</a></p>` +
-      `<p>Team app: <a href="${CFG.app}">${CFG.app}</a>. Your entries reach the app at the next sync (8 AM, and at night after the High Court cause list).</p><p style="color:#888;font-size:12px">Automatic message from the Endowments Court Case Calendar, sent when the High Court cause list is published.</p>`,
+      `<p>Team app: <a href="${CFG.app}">${CFG.app}</a>. Your entries reach the app at the next sync (8 AM, and at night after the High Court cause list).</p><p style="color:#888;font-size:12px">Only cases in the High Court cause list (TTD cases left out). Other dates in the calendar are indications to prepare counters / instructions in advance. Automatic message from the Endowments Court Case Calendar, sent when the cause list is published.</p>`,
     body: `${label} ${first.length} కేసులు / Cases on ${dmy(next)}: ${first.length} (pending your update: ${pending.length})\n` +
       first.map((c, i) => `${i + 1}. ${c.n}  Sec ${c.s || "-"}  ${c.ct || ""}`).join("\n") +
       (later.length ? `\n\nLater this week (${later.length}):\n` + later.map(c => `${dmy(date(c))}  ${c.n}  Sec ${c.s || "-"}  ${c.ct || ""}`).join("\n") : "") +
@@ -306,10 +317,19 @@ async function causelist(pdfFile, excelFile) {
   const res = { today, causeListDate: cl.date, items: cl.items.length, lastAdded: (old.meta || {}).causeListDate || "" };
   if (!cl.items.length || !cl.date || cl.date <= today) { res.result = "not yet published"; console.log(JSON.stringify(res)); process.exit(2); }
   const days = new Set((old.cases || []).flatMap(c => c.ds || (c.d ? [c.d] : [])));
-  if (cl.date <= res.lastAdded || ((old.meta || {}).causeListDate === cl.date)) { res.result = "already added"; console.log(JSON.stringify(res)); process.exit(3); }
   const ei = E.parseEndowmentsInfo(readExcel(excelFile));
   const report = E.buildReport(cl, ei, { known: new Set((old.cases || []).map(c => c.n)) });
+  // c.cl = days the case really appears in the High Court cause list (TTD left out by buildReport).
+  // Other dates in c.ds (from remarks / "2w for CA") are only indications for preparation.
+  const listedKeys = new Set(report.seg.listed.map(c => E.keyOf(c.caseNo)));
+  const markCl = d => { let n = 0; for (const c of d.cases || []) if (listedKeys.has(c.k) && !(c.cl || []).includes(cl.date)) { c.cl = [...(c.cl || []), cl.date].sort(); n++; } return n; };
+  if (cl.date <= res.lastAdded || ((old.meta || {}).causeListDate === cl.date)) {
+    const n = markCl(old);
+    if (n) writeJson(dataPath, old);
+    res.result = "already added"; res.marked = n; console.log(JSON.stringify(res)); process.exit(3);
+  }
   const merged = E.mergeData(old, report, ei, now);
+  res.marked = markCl(merged.data);
   const stamp = now.slice(0, 16).replace(/[-:]/g, "").replace("T", "_");
   fs.mkdirSync(path.join(ROOT, "history"), { recursive: true });
   fs.writeFileSync(path.join(ROOT, "history", `${stamp}_causelist.json`), original);
