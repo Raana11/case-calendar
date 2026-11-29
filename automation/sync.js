@@ -280,18 +280,13 @@ function mail(role, R, to, list, status, today, next) {
   const tbl = (arr, d) => `<table border="1" cellpadding="4" cellspacing="0" style="border-collapse:collapse;font-size:13px">${head}${arr.map((c, i) => row(c, i, d ? d : date(c))).join("")}</table>`;
   const isTom = next === addDays(today, 1), dd = dmy(next).slice(0, 5);
   const label = isTom ? `రేపు (${dd})` : `${dd} న`;
-  let extra = "";
-  if (role === "ALO1") {
-    const nodate = list.filter(c => !(c.ds || []).some(x => x >= today));
-    if (nodate.length) extra = `<p>Heard recently with <b>no next hearing date</b> yet (${nodate.length}): ${nodate.map(c => esc(c.n)).join(", ")}</p>`;
-  }
   return {
     to,
     subject: `${label} ${first.length} కేసులు – Court cases for ${dmy(next)}: ${first.length} (${pending.length} need your update)`,
     htmlBody: `<p>Dear ${title},</p>` +
       `<h3 style="color:#7a2e1d">${label}: ${first.length} కేసులు / Cases listed on ${dmy(next)}: ${first.length}</h3>` +
       (first.length ? `<p>Your update (${ask}) is pending for <b>${pending.length}</b> of them.</p>${tbl(first, next)}` : "<p>No cases listed for you on that day.</p>") +
-      (later.length ? `<h3>Later this week (${later.length})</h3>${tbl(later)}` : "") + extra +
+      (later.length ? `<h3>Later this week (${later.length})</h3>${tbl(later)}` : "") +
       `<p>${form ? "After the hearing, submit each case in your Google Form (pick the case number, choose the option, Submit; then \"Submit another response\")" : "Please fill the yellow columns in your sheet"}: <a href="${link}">${link}</a></p>` +
       `<p>Team app: <a href="${CFG.app}">${CFG.app}</a>. Your entries reach the app at the next sync (8 AM, and at night after the High Court cause list).</p><p style="color:#888;font-size:12px">Automatic message from the Endowments Court Case Calendar, sent when the High Court cause list is published.</p>`,
     body: `${label} ${first.length} కేసులు / Cases on ${dmy(next)}: ${first.length} (pending your update: ${pending.length})\n` +
