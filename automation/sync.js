@@ -1,0 +1,239 @@
+#!/usr/bin/env node
+/* Case Calendar – automatic sync (runs in the cloud routine, or locally for tests).
+
+   node automation/sync.js ingest ROLE FILE      save a Google Sheet read (get_values JSON) for ROLE
+   node automation/sync.js build [--excel FILE]  apply officer edits to data.json, refresh cases-info.json
+                                                 from the Excel (if given), write automation/out/*
+   Officer e-mail addresses come from the CC_EMAILS environment variable (JSON, e.g.
+   {"ALO1":"a@x.com","ALO2":"b@x.com","DEO":"c@x.com"}) and are never written to the repo.
+
+   Roles and what they fill in their Google Sheet (tab "Cases"):
+     DEO  -> S code (counter status)        ALO1 -> C code + Next hearing date (court)
+     ALO2 -> G code (GP office)             every role -> Note
+   Only cells an officer CHANGED since the last sync are applied, so Tally answers and Legal Cell
+   results published in between are not overwritten by old sheet values. */
+"use strict";
+const fs = require("fs"), path = require("path");
+const ROOT = path.resolve(__dirname, "..");
+const E = require(path.join(ROOT, "engine.js"));
+const STATE = path.join(__dirname, "state"), OUT = path.join(__dirname, "out"), IN = path.join(__dirname, "in");
+const CFG = JSON.parse(fs.readFileSync(path.join(__dirname, "config.json"), "utf8"));
+
+const ROLES = {
+  DEO:  { code: "S", inputs: ["S code", "Note"], title: "DEO (Section counters)", ask: "S code" },
+  ALO1: { code: "C", inputs: ["C code", "Next hearing date", "Note"], title: "ALO-1 (Court)", ask: "C code and the next hearing date" },
+  ALO2: { code: "G", inputs: ["G code", "Note"], title: "ALO-2 (GP office)", ask: "G code" },
+};
+const LABELS = {
+  S1: "Counter under circulation", S2: "Pending for GP approval", S3: "Counter filed", S4: "Not required (formal party)",
+  C1: "Adjourned", C2: "For counter", C3: "Interim order", C4: "Judgment reserved", C5: "Disposed", C6: "Not reached",
+  G1: "Handed to GP office", G2: "Approved by GP", G3: "Pending with GP", G4: "Additional material required",
+  G5: "Discussion needed", G6: "Returned for corrections",
+};
+const BASE_COLS = ["Key", "Case No", "Section", "Hearing date", "Temple", "Court / District", "Petitioner", "Counter filed"];
+
+const pad = n => String(n).padStart(2, "0");
+const isoToday = () => { const d = new Date(Date.now() + 5.5 * 3600e3); return d.toISOString().slice(0, 10); }; // IST
+const addDays = (iso, k) => { const d = new Date(iso + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + k); return d.toISOString().slice(0, 10); };
+const dmy = iso => iso ? `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}` : "";
+const toIso = v => { const t = String(v || "").trim(); let m = t.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})/);
+  if (m) return `${m[3]}-${pad(+m[2])}-${pad(+m[1])}`; m = t.match(/^(\d{4})-(\d{2})-(\d{2})/); return m ? m[0] : ""; };
+const code = v => (String(v || "").toUpperCase().match(/^\s*([SCG][1-6])\b/) || [])[1] || "";
+const withLabel = c => c ? `${c} ${LABELS[c] || ""}`.trim() : "";
+const normCaseNo = s => { s = String(s || "").toUpperCase().trim();
+  const m = s.match(/^([A-Z().\s]+?)\s*(?:NO\.?)?\s*(\d+)\s*(?:\/|OF)\s*(\d{4})$/);
+  return m ? `${m[1].replace(/[^A-Z()]/g, "")} ${+m[2]}/${m[3]}` : s; };
+const readJson = (p, dflt) => fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, "utf8")) : dflt;
+const writeJson = (p, v, pretty) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, JSON.stringify(v, null, pretty ? 1 : 0)); };
+const esc = s => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/* ---------- ingest: sheet values -> state/ROLE_sheet.json {key: {col: value, "Case No": ...}} ---------- */
+function ingest(role, file) {
+  if (!ROLES[role]) throw new Error("Unknown role " + role);
+  const raw = fs.readFileSync(file, "utf8").trim();
+  const j = raw ? JSON.parse(raw) : {};
+  const values = Array.isArray(j) ? j : (j.values || []);
+  if (!values.length) { console.log(`${role}: sheet empty – nothing read`); writeJson(path.join(IN, `${role}_sheet.json`), {}); return; }
+  const header = values[0].map(h => String(h).trim());
+  const want = [...BASE_COLS, ...ROLES[role].inputs];
+  if (want.some((h, i) => header[i] !== h && !(i === 5 && header[i] === "District")))
+    throw new Error(`${role}: the header row of the sheet was changed (expected: ${want.join(" | ")}). Fix row 1 of the sheet; nothing was applied.`);
+  const out = {};
+  for (const row of values.slice(1)) {
+    const rec = Object.fromEntries(header.map((h, i) => [h, String(row[i] == null ? "" : row[i]).trim()]));
+    const caseNo = normCaseNo(rec["Case No"]);
+    const key = rec.Key || (caseNo ? E.keyOf(caseNo) : "");
+    if (!key) continue;
+    out[key] = { "Case No": caseNo, ...Object.fromEntries(ROLES[role].inputs.map(c => [c, rec[c] || ""])) };
+  }
+  writeJson(path.join(IN, `${role}_sheet.json`), out);
+  console.log(`${role}: ${Object.keys(out).length} rows read`);
+}
+
+/* ---------- Excel ---------- */
+function readExcel(file) {
+  const XLSX = require("xlsx");
+  const wb = XLSX.readFile(file, { raw: false, cellDates: false });
+  const sh = wb.Sheets[wb.SheetNames[0]];
+  return XLSX.utils.sheet_to_json(sh, { defval: "", raw: false });
+}
+
+/* ---------- build ---------- */
+function build(excel) {
+  const now = new Date().toISOString(), today = isoToday();
+  const dataPath = path.join(ROOT, "data.json"), ciPath = path.join(ROOT, "cases-info.json");
+  const original = fs.readFileSync(dataPath, "utf8");
+  const data = JSON.parse(original);
+  const cases = new Map(data.cases.map(c => [c.k, { ...c, ds: [...(c.ds || (c.d ? [c.d] : []))] }]));
+  const status = { ...(data.status || {}) };
+  const summary = { today, excel: null, applied: {}, added: [], unknown: [], sheetRows: {}, emails: [] };
+
+  // 1. Excel -> cases-info.json and counter/section refresh for known cases
+  let ciRows = readJson(ciPath, { rows: [] }).rows, ciChanged = false;
+  if (excel) {
+    const rows = readExcel(excel);
+    const ci = E.buildCasesInfo(rows, now);
+    ci.meta.source = `endowmentsinfo Excel ${path.basename(excel)} (automatic)`;
+    writeJson(ciPath, ci); ciRows = ci.rows; ciChanged = true;
+    const ei = E.parseEndowmentsInfo(rows);
+    let refreshed = 0;
+    for (const c of cases.values()) {
+      const rec = ei.map.get(c.n); if (!rec) continue;
+      const site = E.COUNTER_LABEL[rec.counter];
+      if (c.site !== site) { c.site = site; refreshed++; }
+      if (rec.sec && c.s !== rec.sec.toUpperCase()) { c.s = rec.sec.toUpperCase(); refreshed++; }
+      if (rec.temple && !c.sub) c.sub = rec.temple;
+    }
+    summary.excel = { file: path.basename(excel), cases: ci.meta.count, ttd: ci.meta.ttdExcluded, refreshed };
+  }
+  // number/year -> endowmentsinfo row, to show temple / petitioner / counter in the sheets
+  const ci = new Map(ciRows.map(r => [`${r[0]}/${r[1]}`, r]));
+  const info = c => ci.get(c.n.replace(/^[^ ]+ /, "")) || [];
+
+  // 2. officer edits -> data.json (only what changed since the sheet was last written)
+  for (const [role, R] of Object.entries(ROLES)) {
+    const cur = readJson(path.join(IN, `${role}_sheet.json`), null);
+    if (cur === null) continue;                             // no read this run
+    const snap = readJson(path.join(STATE, `${role}_snapshot.json`), {});
+    let n = 0;
+    for (const [k, row] of Object.entries(cur)) {
+      const before = snap[k] || {};
+      const changed = R.inputs.filter(col => (row[col] || "") !== (before[col] || ""));
+      if (!changed.length) continue;
+      let c = cases.get(k);
+      if (!c) {
+        if (role !== "ALO1" || !row["Case No"]) { summary.unknown.push(`${role}:${k}`); continue; }
+        c = { k, n: row["Case No"], ds: [], site: "Added by ALO-1" };
+        const r = info(c); if (r.length) { c.s = r[3]; c.dist = r[4]; c.sub = r[6]; }
+        cases.set(k, c); summary.added.push(c.n);
+      }
+      const st = { ...(status[k] || {}) };
+      if (changed.includes(R.inputs[0])) { const v = code(row[R.inputs[0]]); if (v) st[R.code] = v; else delete st[R.code]; }
+      if (role === "ALO1" && changed.includes("Next hearing date")) {
+        const nd = toIso(row["Next hearing date"]);
+        if (nd) { st.nd = nd; if (!c.ds.includes(nd)) { c.ds.push(nd); c.ds.sort(); } c.d = c.ds[c.ds.length - 1]; }
+      }
+      if (changed.includes("Note") && row.Note) st.note = `${today.slice(8, 10)}-${today.slice(5, 7)} ${R.title.split(" ")[0]}: ${row.Note}`;
+      st.at = now; status[k] = st; n++;
+    }
+    summary.applied[role] = n;
+    const cleared = Object.entries(cur).filter(([k, row]) => (snap[k] || {})[R.inputs[0]] && !row[R.inputs[0]]).length;
+    if (cleared > 20 && process.env.CC_ALLOW_MASS_CLEAR !== "1")
+      throw new Error(`${role}: ${cleared} codes were cleared in the sheet at once. This looks like an accident, so nothing was written. Check the sheet (Version history) and run again.`);
+  }
+
+  // 3. which cases each sheet shows
+  const ds = c => c.ds || [];
+  const inWin = (c, lo, hi) => ds(c).some(x => x >= lo && x <= hi);
+  const hasFuture = c => ds(c).some(x => x >= today);
+  const pick = {
+    // court: listed in the last 7 days with no next date yet (not disposed), or listed in the next 7 days
+    ALO1: c => (inWin(c, addDays(today, -7), addDays(today, -1)) && !hasFuture(c) && (status[c.k] || {}).C !== "C5")
+      || inWin(c, today, addDays(today, 7)),
+    // GP office: listed in the next 14 days and counter not filed / under circulation
+    ALO2: c => inWin(c, addDays(today, -3), addDays(today, 14)) && (/NOT filed|blank/i.test(c.site || "") || ["S1", "S2"].includes((status[c.k] || {}).S)),
+    // DEO: listed in the next 14 days (and the last 3)
+    DEO: c => inWin(c, addDays(today, -3), addDays(today, 14)),
+  };
+  const nextOrLast = c => ds(c).find(x => x >= today) || ds(c)[ds(c).length - 1] || "";
+  fs.rmSync(OUT, { recursive: true, force: true }); fs.mkdirSync(OUT, { recursive: true });
+  const emails = process.env.CC_EMAILS ? JSON.parse(process.env.CC_EMAILS) : {};
+  for (const [role, R] of Object.entries(ROLES)) {
+    const cur = readJson(path.join(IN, `${role}_sheet.json`), {});
+    const list = [...cases.values()].filter(c => pick[role](c) || (cur[c.k] && R.inputs.some(col => cur[c.k][col])))
+      .sort((a, b) => nextOrLast(a).localeCompare(nextOrLast(b)) || (a.s || "").localeCompare(b.s || "") || a.n.localeCompare(b.n));
+    const snap = {}, rows = [];
+    for (const c of list) {
+      const st = status[c.k] || {}, r = info(c);
+      const vals = { [R.inputs[0]]: withLabel(st[R.code]), Note: (cur[c.k] || {}).Note || "" };
+      if (role === "ALO1") vals["Next hearing date"] = st.nd && st.nd >= today ? dmy(st.nd) : "";
+      snap[c.k] = vals;
+      rows.push([c.k, c.n, c.s || "", dmy(nextOrLast(c)), c.sub || r[6] || "", [c.ct, c.dist].filter(Boolean).join(" · "),
+        r[7] || "", c.site || r[8] || "", ...R.inputs.map(col => vals[col])]);
+    }
+    const values = [[...BASE_COLS, ...R.inputs], ...rows];
+    const last = String.fromCharCode(64 + values[0].length);
+    writeJson(path.join(OUT, `sheet_${role}.json`), { spreadsheetId: CFG.sheets[role], range: `Cases!A1:${last}${values.length}`, clear: `Cases!A2:${last}`, values });
+    writeJson(path.join(OUT, `snapshot_${role}.json`), snap);   // moved to state/ by "confirm" once the sheet is written
+    summary.sheetRows[role] = rows.length;
+    const to = [].concat(emails[role] || []).filter(Boolean);
+    if (to.length) { writeJson(path.join(OUT, `email_${role}.json`), mail(role, R, to, list, status, today)); summary.emails.push(role); }
+  }
+
+  // 4. write data.json (backup first) only if something changed
+  const list = [...cases.values()].sort((a, b) => a.n.localeCompare(b.n));
+  const changed = JSON.stringify(list) !== JSON.stringify(data.cases) || JSON.stringify(status) !== JSON.stringify(data.status || {});
+  if (changed) {
+    const stamp = now.slice(0, 16).replace(/[-:]/g, "").replace("T", "_");
+    fs.writeFileSync(path.join(ROOT, "history", `${stamp}_auto.json`), original);
+    data.meta = { ...data.meta, at: now, count: list.length, autoSync: now };
+    writeJson(dataPath, { ...data, cases: list, status });
+  }
+  summary.dataChanged = changed; summary.casesInfoChanged = ciChanged;
+  summary.next7 = list.filter(c => inWin(c, today, addDays(today, 7))).length;
+  summary.tomorrow = list.filter(c => ds(c).includes(addDays(today, 1))).length;
+  summary.commitMessage = "Auto sync " + today + ": " + [
+    summary.excel && `endowmentsinfo ${summary.excel.cases} cases`,
+    Object.entries(summary.applied).filter(([, n]) => n).map(([r, n]) => `${r} ${n}`).join(", "),
+    summary.added.length && `${summary.added.length} cases added by ALO-1`].filter(Boolean).join("; ");
+  writeJson(path.join(OUT, "summary.json"), summary, true);
+  console.log(JSON.stringify(summary, null, 1));
+}
+
+function mail(role, R, to, list, status, today) {
+  const hi = addDays(today, 7), tom = addDays(today, 1);
+  const up = list.filter(c => (c.ds || []).some(x => x >= today && x <= hi));
+  const pending = up.filter(c => !(status[c.k] || {})[R.code]);
+  const link = `https://docs.google.com/spreadsheets/d/${CFG.sheets[role]}/edit`;
+  const date = c => (c.ds || []).find(x => x >= today) || "";
+  const rows = up.map(c => `<tr><td>${dmy(date(c))}</td><td>${esc(c.n)}</td><td>${esc(c.s)}</td><td>${esc(c.ct)}</td><td>${esc(c.sub || "")}</td><td>${(status[c.k] || {})[R.code] || ""}</td></tr>`).join("");
+  const table = up.length ? `<table border="1" cellpadding="4" cellspacing="0" style="border-collapse:collapse;font-size:13px"><tr style="background:#7a2e1d;color:#fff"><th>Date</th><th>Case No</th><th>Sec</th><th>Court</th><th>Temple</th><th>${R.code} code</th></tr>${rows}</table>` : "<p>No hearings in the next 7 days.</p>";
+  let extra = "";
+  if (role === "ALO1") {
+    const nodate = list.filter(c => !(c.ds || []).some(x => x >= today));
+    if (nodate.length) extra = `<p>Heard recently with <b>no next hearing date</b> yet (${nodate.length}): ${nodate.map(c => esc(c.n)).join(", ")}</p>`;
+  }
+  const nTom = up.filter(c => (c.ds || []).includes(tom)).length;
+  return {
+    to,
+    subject: `Court cases ${dmy(today)}: ${up.length} in next 7 days (tomorrow ${nTom}), ${pending.length} need your update`,
+    htmlBody: `<p>Dear ${R.title},</p><p>Cases listed in the next 7 days: <b>${up.length}</b> (tomorrow: <b>${nTom}</b>). Your update (${R.ask}) is pending for <b>${pending.length}</b> of them.</p>${table}${extra}<p>Please fill the yellow columns in your sheet: <a href="${link}">${link}</a></p><p>Team app: <a href="${CFG.app}">${CFG.app}</a>. Your entries reach the app at the next sync (8 AM and 6 PM).</p><p style="color:#888;font-size:12px">Automatic message from the Endowments Court Case Calendar.</p>`,
+    body: `Cases in the next 7 days: ${up.length} (tomorrow ${nTom}). Pending your update: ${pending.length}.\n` +
+      up.map(c => `${dmy(date(c))}  ${c.n}  Sec ${c.s || "-"}  ${c.ct || ""}`).join("\n") + `\n\nYour sheet: ${link}\nTeam app: ${CFG.app}`,
+  };
+}
+
+// after the sheet for ROLE was rewritten from out/sheet_ROLE.json, remember what it now shows
+function confirm(role) {
+  fs.mkdirSync(STATE, { recursive: true });
+  fs.renameSync(path.join(OUT, `snapshot_${role}.json`), path.join(STATE, `${role}_snapshot.json`));
+  console.log(`${role}: snapshot saved`);
+}
+
+const [cmd, a1, a2] = process.argv.slice(2);
+if (cmd === "ingest" && a1 && a2) ingest(a1.toUpperCase(), a2);
+else if (cmd === "confirm" && a1) confirm(a1.toUpperCase());
+else if (cmd === "excel-seen" && a1 && a2) { writeJson(path.join(STATE, "excel.json"), { id: a1, modifiedTime: a2 }, true); console.log("excel recorded"); }
+else if (cmd === "excel-last") console.log(JSON.stringify(readJson(path.join(STATE, "excel.json"), {})));
+else if (cmd === "build") { const i = process.argv.indexOf("--excel"); build(i > 0 ? process.argv[i + 1] : null); }
+else { console.error("usage: sync.js ingest ROLE FILE | build [--excel FILE] | confirm ROLE | excel-seen ID MODIFIED | excel-last"); process.exit(1); }
