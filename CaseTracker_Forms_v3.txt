@@ -1,0 +1,251 @@
+/**
+ * Legal Cell – Case Tracker Google Forms (pilot)
+ * ------------------------------------------------
+ * What this script does
+ *   setup()        – run ONCE. Creates 3 Google Forms (ALO-1, ALO-2, High Court DEO),
+ *                    one response Google Sheet, and a 15-minute timer.
+ *   checkNewCauseList() – runs every 15 minutes; when a NEW cause list is in the calendar it
+ *                    refills the forms (dailyRefresh) and e-mails you the WhatsApp messages.
+ *   refreshNow()   – run by hand to refill the forms now.  installTriggers() – run once to set the timer.
+ *   dailyRefresh() – Reads today's cases from the
+ *                    Case Calendar (raana11.github.io/case-calendar/data.json) – only cases in
+ *                    today's High Court cause list, TTD left out – puts them
+ *                    in each form's "Case number" dropdown, and emails you the 3 WhatsApp
+ *                    messages with one-tap "Open in WhatsApp" links.
+ * TTD cases are always left out.
+ */
+
+const DATA_URL = 'https://raana11.github.io/case-calendar/data.json';
+const TZ = 'Asia/Kolkata';
+const P = PropertiesService.getScriptProperties();
+
+const FORMS = {
+  ALO1: {
+    title: 'ALO-1 – Court result',
+    desc: 'Legal Cell, Endowments Dept. Update what happened in court today for each case.\n' +
+          'One case per response, then tap "Submit another response".',
+    outcomeTitle: 'What happened in court today?',
+    options: ['C1 – Adjourned', 'C2 – For counter (CA)', 'C3 – Interim order',
+              'C4 – Judgment reserved', 'C5 – Disposed / closed', 'C6 – Not reached'],
+    nextDate: true,
+    remarksTitle: 'Orders / remarks'
+  },
+  ALO2: {
+    title: 'ALO-2 – GP office status',
+    desc: 'Legal Cell, Endowments Dept. Update the status of each counter at the GP office.\n' +
+          'One case per response, then tap "Submit another response".',
+    outcomeTitle: 'Status at GP office',
+    options: ['G1 – Handed to GP office', 'G2 – Approved by GP', 'G3 – Pending with GP',
+              'G4 – Additional material required', 'G5 – Discussion needed',
+              'G6 – Returned for corrections', 'G7 – Other (write in remarks)'],
+    nextDate: false,
+    remarksTitle: 'Remarks'
+  },
+  DEO: {
+    title: 'High Court DEO – endowmentsinfo update',
+    desc: 'Legal Cell, Endowments Dept. Update the endowmentsinfo action for each case.\n' +
+          'One case per response, then tap "Submit another response".',
+    outcomeTitle: 'Action taken',
+    options: ['D1 – Affidavit uploaded', 'D2 – Papers awaited', 'D3 – Section assigned',
+              'D4 – Not an Endowments case', 'D5 – Case data updated', 'D6 – Case status updated'],
+    nextDate: false,
+    remarksTitle: 'Remarks'
+  }
+};
+
+/* ---------------- run ONCE ---------------- */
+function setup() {
+  if (P.getProperty('SHEET_ID')) {
+    Logger.log('Already set up. Forms: ' + listLinks_());
+    return;
+  }
+  const ss = SpreadsheetApp.create('Case Tracker – Form responses');
+  P.setProperty('SHEET_ID', ss.getId());
+
+  Object.keys(FORMS).forEach(function (key) {
+    const f = FORMS[key];
+    const form = FormApp.create(f.title);
+    form.setDescription(f.desc)
+        .setConfirmationMessage('Saved. Thank you – ధన్యవాదాలు.')
+        .setShowLinkToRespondAgain(true)
+        .setAllowResponseEdits(false)
+        .setCollectEmail(false);
+
+    const caseQ = form.addListItem().setTitle('Case number').setRequired(true)
+        .setHelpText('Cases in the High Court cause list (filled when the list is published)');
+    caseQ.setChoiceValues(['(no cases yet – list fills when the cause list is published)']);
+
+    form.addMultipleChoiceItem().setTitle(f.outcomeTitle).setRequired(true)
+        .setChoiceValues(f.options);
+    if (f.nextDate) {
+      form.addListItem().setTitle('Next hearing date').setRequired(false)
+          .setChoiceValues(['(filled automatically)']);
+    }
+    form.addParagraphTextItem().setTitle(f.remarksTitle).setRequired(false);
+
+    form.setDestination(FormApp.DestinationType.SPREADSHEET, ss.getId());
+    P.setProperty(key + '_ID', form.getId());
+    P.setProperty(key + '_CASEQ', String(caseQ.getId()));
+    P.setProperty(key + '_URL', form.getPublishedUrl());
+  });
+
+  SpreadsheetApp.flush();
+  renameResponseTabs_(ss);
+  const blank = ss.getSheetByName('Sheet1');
+  if (blank && ss.getSheets().length > 1) ss.deleteSheet(blank);
+
+  installTriggers();
+  dailyRefresh(true);   // fill the latest cause list straight away
+  Logger.log('Done. ' + listLinks_() + '\nResponse sheet: ' + ss.getUrl());
+}
+
+/* ---------------- run every 15 minutes (installTriggers) ----------------
+   As soon as the cloud sync has added a NEW High Court cause list to the Case Calendar
+   (data.meta.causeListDate changes), the dropdowns are refilled with the cases of that
+   cause list – and of the previous cause list day, so ALO-1 can still report those
+   results – and you get the WhatsApp messages by e-mail. TTD cases are always left out.
+   Other calendar dates (e.g. "2w for CA") are only indications and never enter the forms. */
+function checkNewCauseList() { dailyRefresh(false); }
+
+/** Run by hand to refill the forms now (even if the cause list was already used). */
+function refreshNow() { dailyRefresh(true); }
+
+/** Run ONCE after pasting this version: replaces the old 7 PM timer with a 15-minute check. */
+function installTriggers() {
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (['dailyRefresh', 'checkNewCauseList'].indexOf(t.getHandlerFunction()) >= 0) ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger('checkNewCauseList').timeBased().everyMinutes(15).create();
+  Logger.log('Timer set: checks for a new cause list every 15 minutes.');
+}
+
+function dailyRefresh(force) {
+  const data = JSON.parse(UrlFetchApp.fetch(DATA_URL + '?t=' + Date.now(),
+      { muteHttpExceptions: true }).getContentText());
+  const clDate = (data.meta || {}).causeListDate || '';
+  Logger.log('Calendar cause list: ' + clDate + ' · forms last filled for: ' + P.getProperty('LAST_CL'));
+  if (!clDate) { Logger.log('No cause list in the calendar yet.'); return; }
+  if (force !== true && P.getProperty('LAST_CL') === clDate) { Logger.log('Nothing new.'); return; }
+
+  // the newest two cause-list days (e.g. tomorrow's list and today's)
+  const days = {};
+  data.cases.forEach(function (c) { (c.cl || []).forEach(function (d) { if (d <= clDate) days[d] = 1; }); });
+  const useDays = Object.keys(days).sort().slice(-2);
+  if (useDays.indexOf(clDate) < 0) { Logger.log('Newest cause list not marked yet – will try again.'); return; }
+
+  const notTTD = function (c) { return c.s !== 'TTD' && !/TTD|TIRUMALA TIRUPATI/i.test(c.sub || ''); };
+  const dayOf = function (c) { return useDays.filter(function (d) { return (c.cl || []).indexOf(d) >= 0; }).pop(); };
+  const listed = data.cases.filter(function (c) { return dayOf(c) && notTTD(c); });
+  const st = function (c) { return (data.status || {})[c.k] || {}; };
+  const label = function (c) {
+    return c.n + (c.s ? '  (Sec ' + c.s + ')' : '') + (c.ct ? '  ' + c.ct : '') + '  [' + dmy_(dayOf(c)).slice(0, 5) + ']';
+  };
+
+  const lists = {
+    ALO1: listed,
+    // counters still to be filed or at GP office
+    ALO2: listed.filter(function (c) {
+      return /NOT filed|blank/i.test(c.site || '') || ['S1', 'S2'].indexOf(st(c).S) >= 0 || st(c).C === 'C2';
+    }),
+    // not yet in endowmentsinfo, status blank there, or no section assigned
+    DEO: listed.filter(function (c) {
+      return /Not in endowmentsinfo|blank/i.test(c.site || '') || !c.s;
+    })
+  };
+  const byDay = function (a, b) { return dayOf(b).localeCompare(dayOf(a)) || a.n.localeCompare(b.n); };
+
+  const msgs = [];
+  Object.keys(FORMS).forEach(function (key) {
+    const form = FormApp.openById(P.getProperty(key + '_ID'));
+    const q = form.getItemById(Number(P.getProperty(key + '_CASEQ'))).asListItem();
+    const arr = lists[key].slice().sort(byDay);
+    const items = arr.map(label);
+    const nNew = arr.filter(function (c) { return dayOf(c) === clDate; }).length;
+    q.setChoiceValues(items.length ? items : ['No cases for you in the cause list']);
+    q.setHelpText('High Court cause list of ' + dmy_(clDate) + ' (' + nNew + ')' +
+        (useDays.length > 1 ? ' and of ' + dmy_(useDays[0]) + ' (' + (items.length - nNew) + ')' : '') + '. TTD left out.');
+    if (nNew) msgs.push({ who: FORMS[key].title, count: nNew, text: pushText_(key, clDate, nNew) });
+  });
+
+  refreshDates_();
+  P.setProperty('LAST_CL', clDate);
+  Logger.log('Forms filled for cause lists ' + useDays.join(', '));
+  if (msgs.length) emailPush_(clDate, msgs);
+}
+
+/* ---------------- ALO-1 "Next hearing date" as a dropdown ----------------
+   iPhones show no calendar for a Google Forms date question, and its MM/DD order invites
+   mistakes, so the question is a list of dates ("Mon 07-12-2026") for the next 90 days. */
+function refreshDates_() {
+  const form = FormApp.openById(P.getProperty('ALO1_ID'));
+  let item = null, at = -1;
+  form.getItems().forEach(function (it, i) {
+    if (it.getTitle() === 'Next hearing date' && !item) { item = it; at = i; }
+  });
+  if (item && item.getType() === FormApp.ItemType.DATE) {   // one-time switch from the old date question
+    form.deleteItem(item);
+    const li = form.addListItem().setTitle('Next hearing date').setRequired(false);
+    form.moveItem(li.getIndex(), at);
+    item = { asListItem: function () { return li; } };
+  }
+  if (!item) return;
+  const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'], out = [];
+  const d = new Date();
+  for (let i = 1; out.length < 78; i++) {
+    const x = new Date(d.getTime() + i * 864e5);
+    if (Utilities.formatDate(x, TZ, 'u') === '7') continue;   // no Sundays
+    out.push(days[+Utilities.formatDate(x, TZ, 'u') % 7] + ' ' + Utilities.formatDate(x, TZ, 'dd-MM-yyyy'));
+  }
+  item.asListItem().setChoiceValues(out)
+      .setHelpText('Pick the next date given by the court. Leave blank if disposed / no date.');
+}
+/** Run once by hand to switch the date question to a dropdown now. */
+function fixDateQuestion() { refreshDates_(); Logger.log('Next hearing date is now a dropdown.'); }
+
+/* ---------------- WhatsApp push text ---------------- */
+function pushText_(key, today, n) {
+  const url = P.getProperty(key + '_URL');
+  const what = {
+    ALO1: n + ' Endowments cases are in the High Court cause list of ' + dmy_(today) + '.\nAfter the hearing, update the court result of each case:',
+    ALO2: n + ' of them need a GP office / counter status update.\nPlease update each counter:',
+    DEO:  n + ' of them need data entry / status update in endowmentsinfo.\nPlease update each case:'
+  }[key];
+  return '🔔 *Legal Cell – Cause list ' + dmy_(today) + '*\n\n' + what +
+         '\n👉 ' + url +
+         '\n\nPick the case number → choose the option → Submit.' +
+         '\nFor the next case, tap "Submit another response".' +
+         '\n– Legal Cell, Endowments Dept.';
+}
+
+function emailPush_(today, msgs) {
+  const me = Session.getEffectiveUser().getEmail();
+  let html = '<p>Today\'s WhatsApp messages (' + dmy_(today) + '). Tap a button, pick the person in WhatsApp, and press Send.</p>';
+  msgs.forEach(function (m) {
+    const wa = 'https://wa.me/?text=' + encodeURIComponent(m.text);
+    html += '<h3>' + m.who + ' – ' + m.count + ' cases</h3>' +
+            '<p><a href="' + wa + '" style="background:#1f9d55;color:#fff;padding:8px 14px;border-radius:6px;text-decoration:none">Open in WhatsApp</a></p>' +
+            '<pre style="white-space:pre-wrap;font-family:inherit;background:#f4f4f4;padding:8px">' + m.text + '</pre>';
+  });
+  html += '<p>Responses: <a href="' + SpreadsheetApp.openById(P.getProperty('SHEET_ID')).getUrl() + '">Case Tracker – Form responses</a></p>';
+  MailApp.sendEmail({ to: me, subject: 'Legal Cell – WhatsApp push ' + dmy_(today), htmlBody: html });
+}
+
+/* ---------------- helpers ---------------- */
+function renameResponseTabs_(ss) {
+  const names = { ALO1: 'ALO-1 responses', ALO2: 'ALO-2 responses', DEO: 'DEO responses' };
+  ss.getSheets().forEach(function (sh) {
+    const fu = sh.getFormUrl && sh.getFormUrl();
+    if (!fu) return;
+    Object.keys(names).forEach(function (k) {
+      if (fu.indexOf(P.getProperty(k + '_ID')) >= 0) sh.setName(names[k]);
+    });
+  });
+}
+function dmy_(iso) { const p = iso.split('-'); return p[2] + '-' + p[1] + '-' + p[0]; }
+function listLinks_() {
+  return Object.keys(FORMS).map(function (k) {
+    return FORMS[k].title + ': ' + P.getProperty(k + '_URL');
+  }).join('\n');
+}
+/** Run this any time to see the 3 form links in the log. */
+function showLinks() { Logger.log(listLinks_()); }
