@@ -1,0 +1,9 @@
+{
+  "name": "case-calendar-automation",
+  "private": true,
+  "dependencies": {
+    "pdfjs-dist": "4.10.38",
+    "pdfkit": "0.15.0",
+    "xlsx": "0.18.5"
+  }
+}
