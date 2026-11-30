@@ -75,7 +75,8 @@ function ingest(role, file) {
 
 /* ---------- forms: Google Form responses (get_values JSON of one response tab) -> in/forms_ROLE.json ---------- */
 // the response sheet is en_US: "11/29/2026 21:05:03" and "12/5/2026" are month/day/year
-const mdy = v => { const t = String(v || "").trim(); let m = t.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+const mdy = v => { const t = String(v || "").trim(); let m = t.match(/(\d{2})-(\d{2})-(\d{4})/);   // dropdown "Mon 07-12-2026"
+  if (m) return `${m[3]}-${m[2]}-${m[1]}`; m = t.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
   if (m) return `${m[3]}-${pad(+m[1])}-${pad(+m[2])}`; m = t.match(/^(\d{4})-(\d{2})-(\d{2})/); return m ? m[0] : ""; };
 const FORM_TABS = { ALO1: "ALO-1 responses", ALO2: "ALO-2 responses", DEO: "DEO responses" };
 const D_LABELS = { D1: "Affidavit uploaded", D2: "Papers awaited", D3: "Section assigned", D4: "Not an Endowments case",
@@ -172,7 +173,9 @@ function build(excel) {
     const done = formState[role] || 0;
     if (f.rows.length < done) { summary.forms[role] = `rows went down from ${done} to ${f.rows.length}; nothing applied`; formStateNew[role] = f.rows.length; continue; }
     const col = re => f.header.findIndex(h => re.test(h));
-    const iCase = 1, iCode = col(/happened in court|status at gp|action taken/i), iNext = col(/next hearing/i), iRem = col(/remark/i);
+    const iCase = 1, iCode = col(/happened in court|status at gp|action taken/i), iRem = col(/remark/i);
+    // the date question was replaced once (date -> dropdown), so the sheet can have two "Next hearing date" columns
+    const iNexts = f.header.map((h, i) => /next hearing/i.test(h) ? i : -1).filter(i => i >= 0);
     let n = 0;
     for (const row of f.rows.slice(done)) {
       const caseNo = normCaseNo(String(row[iCase] || "").split(/\s{2,}|\s+\(/)[0]);
@@ -185,7 +188,7 @@ function build(excel) {
       if (/^G[1-6]$/.test(cd)) st.G = cd;
       if (/^D[1-6]$/.test(cd)) st.D = cd;
       if (role === "ALO1") {
-        const nd = mdy(row[iNext]);
+        const nd = iNexts.map(i => mdy(row[i])).find(Boolean) || "";
         if (nd) { st.nd = nd; if (!c.ds.includes(nd)) { c.ds.push(nd); c.ds.sort(); } c.d = c.ds[c.ds.length - 1]; }
       }
       const what = /^D[1-6]$/.test(cd) ? `${cd} ${D_LABELS[cd]}` : cd === "G7" ? "Other" : "";
@@ -225,6 +228,17 @@ function build(excel) {
   };
   summary.causeListDay = clDay > today ? clDay : "";
   summary.onCauseList = clDay > today ? [...cases.values()].filter(c => (c.cl || []).includes(clDay)).length : 0;
+  // the cause-list PDF (same cases as the e-mails, TTD left out) for ALO-1 and ALO-2
+  const clRows = readJson(path.join(IN, "causelist_rows.json"), null);
+  let attach = null;
+  if (clRows && clRows.date === nextDay) {
+    const name = `Endowments_Cause_List_${dmy(nextDay).replace(/\//g, ".")}.pdf`, file = path.join(OUT, name);
+    const withSec = clRows.rows.map(r => { const c = cases.get(E.keyOf(r.caseNo.replace("/", " "))) || {};
+      return r.sec || !c.s ? r : { ...r, sec: `${String(c.s).toUpperCase()}(SEC)` }; });   // section from the app if the list has none
+    causeListPdf(file, nextDay, withSec.filter(r => !/TTD/i.test(r.sec)));
+    attach = { filename: name, mimeType: "application/pdf", path: file };
+    summary.pdf = { file: name, rows: clRows.rows.length };
+  }
   for (const [role, R] of Object.entries(ROLES)) {
     const cur = readJson(path.join(IN, `${role}_sheet.json`), {});
     const list = [...cases.values()].filter(c => pick[role](c) || (cur[c.k] && R.inputs.some(col => cur[c.k][col])))
@@ -247,7 +261,9 @@ function build(excel) {
     const cc = [].concat(emails.cc || []).filter(x => x && !to.includes(x));
     if (to.length && clDay === nextDay) {
       const onList = [...cases.values()].filter(c => (c.cl || []).includes(nextDay) && taskFor[role](c));
-      writeJson(path.join(OUT, `email_${role}.json`), { ...mail(role, R, to, onList, status, today, nextDay), cc }); summary.emails.push(role);
+      const em = { ...mail(role, R, to, onList, status, today, nextDay), cc };
+      if (attach && (role === "ALO1" || role === "ALO2")) em.attachment = attach;   // sha256 added by "attach-ready"
+      writeJson(path.join(OUT, `email_${role}.json`), em); summary.emails.push(role);
     }
   }
 
@@ -312,7 +328,8 @@ async function causelist(pdfFile, excelFile) {
   const today = isoToday(), now = new Date().toISOString();
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
   const pdf = await pdfjs.getDocument({ data: new Uint8Array(fs.readFileSync(pdfFile)), isEvalSupported: false, verbosity: 0 }).promise;
-  const cl = E.parseCauseList(await E.pdfToLines(pdf));
+  const pages = await E.pdfToLines(pdf);
+  const cl = E.parseCauseList(pages);
   const dataPath = path.join(ROOT, "data.json"), original = fs.readFileSync(dataPath, "utf8"), old = JSON.parse(original);
   const res = { today, causeListDate: cl.date, items: cl.items.length, lastAdded: (old.meta || {}).causeListDate || "" };
   if (!cl.items.length || !cl.date || cl.date <= today) { res.result = "not yet published"; console.log(JSON.stringify(res)); process.exit(2); }
@@ -322,6 +339,7 @@ async function causelist(pdfFile, excelFile) {
   // c.cl = days the case really appears in the High Court cause list (TTD left out by buildReport).
   // Other dates in c.ds (from remarks / "2w for CA") are only indications for preparation.
   const listedKeys = new Set(report.seg.listed.map(c => E.keyOf(c.caseNo)));
+  saveListRows(pages, cl, report);
   const markCl = d => { let n = 0; for (const c of d.cases || []) if (listedKeys.has(c.k) && !(c.cl || []).includes(cl.date)) { c.cl = [...(c.cl || []), cl.date].sort(); n++; } return n; };
   if (cl.date <= res.lastAdded || ((old.meta || {}).causeListDate === cl.date)) {
     const n = markCl(old);
@@ -342,6 +360,69 @@ async function causelist(pdfFile, excelFile) {
   console.log(JSON.stringify(res, null, 1));
 }
 
+/* ---------- the "ENDOWMENTS CAUSE LIST dd.mm.yyyy" PDF for ALO-1 / ALO-2 ---------- */
+// bench of every item: the judges named under the "COURT NO. x" heading in force when the item appears
+function saveListRows(pages, cl, report) {
+  const bench = new Map();
+  let court = "", judges = [], reading = false;
+  for (const lines of pages) for (const ln of lines) {
+    const t = ln.items.map(i => i.s).join(" ").replace(/\s+/g, " ").trim();
+    let m;
+    if ((m = t.match(/^COURT NO\.?\s*(\d+)$/i))) { court = m[1]; judges = []; reading = true; continue; }
+    if (reading && /HONOURABLE|HON'BLE/i.test(t) && !/To be Heard/i.test(t)) { judges.push(t); continue; }
+    if (/To be Heard/i.test(t)) reading = false;
+    if ((m = t.match(/^(\d+(?:\.\d+)?)\s+([A-Z][A-Z().]*\/\d+\/\d{4})/)) && court && !bench.has(court + "|" + m[1]))
+      bench.set(court + "|" + m[1], judges.slice());
+  }
+  const head = js => js.map((j, i) => (i ? "" : "THE ") + j.replace(/^THE\s+/i, "").replace(/HONOURABLE/i, "HON'BLE")).join(" & ");
+  const stage = s => { s = String(s || "").toUpperCase();
+    return /ADMISSION/.test(s) ? "ADMISSION" : /FINAL/.test(s) ? "FINAL HEARING" : /ORDERS/.test(s) ? "FOR ORDERS"
+      : /INTERLOCUTORY/.test(s) ? "INTERLOCUTORY" : /SPECIAL|SPL/.test(s) ? "SPL IDENTIFIED" : /HEARING/.test(s) ? "FOR HEARING" : s.slice(0, 18); };
+  const num = x => String(x).split(".").map(Number);
+  const rows = report.seg.listed.map(c => {
+    const sno = String(c.item).split(", ")[0];
+    return { court: +c.court, sno, item: c.item, caseNo: c.caseNo.replace(" ", "/").replace(/\s+/g, ""), stage: stage(c.stage),
+      district: String(c.district || "").toUpperCase(), sec: c.sec ? `${String(c.sec).toUpperCase()}(SEC)` : "",
+      bench: head(bench.get(c.court + "|" + sno) || []) };
+  }).sort((a, b) => a.court - b.court || num(a.sno)[0] - num(b.sno)[0] || (num(a.sno)[1] || 0) - (num(b.sno)[1] || 0));
+  writeJson(path.join(IN, "causelist_rows.json"), { date: cl.date, rows }, true);
+}
+
+function causeListPdf(file, date, rows) {
+  const PDFDocument = require("pdfkit");
+  const doc = new PDFDocument({ size: "A4", margins: { top: 40, left: 40, right: 40, bottom: 5 }, info: { Title: `Endowments Cause List ${dmy(date).replace(/\//g, ".")}` } });
+  doc.pipe(fs.createWriteStream(file));
+  const X = [40, 76, 160, 262, 356, 430, 555], H = 15.5, title = `ENDOWMENTS CAUSE LIST ${dmy(date).replace(/\//g, ".")}`;
+  const cols = ["ITEM", "CASE NO", "CASE STAGE", "DISTRICT", "SECTION", "REMARKS"];
+  let y = 0, page = 0;
+  const grid = (yy, h, spans) => { doc.lineWidth(0.5).rect(X[0], yy, X[6] - X[0], h).stroke();
+    if (!spans) for (let i = 1; i < 6; i++) doc.moveTo(X[i], yy).lineTo(X[i], yy + h).stroke(); };
+  const cell = (txt, i, yy, bold) => doc.font(bold ? "Helvetica-Bold" : "Helvetica").fontSize(8.5)
+    .text(txt, X[i] + 2, yy + 4, { width: X[i + 1] - X[i] - 4, align: "center", lineBreak: false, ellipsis: true });
+  const newPage = () => {
+    if (page) doc.addPage();
+    page++;
+    doc.font("Helvetica-Bold").fontSize(14).text(title, X[0], 42, { width: X[6] - X[0], align: "center" });
+    y = 66; grid(y, H); cols.forEach((c, i) => cell(c, i, y, true)); y += H;
+    doc.font("Helvetica").fontSize(8).text(`Page ${page}`, X[0], 812, { width: X[6] - X[0], align: "right" });
+  };
+  newPage();
+  let court = null;
+  for (const r of rows) {
+    if (r.court !== court) {
+      if (y + 2 * H > 800) newPage();
+      court = r.court; grid(y, H, true);
+      doc.font("Helvetica-Bold").fontSize(8.5).text(`COURT NO : ${r.court}${r.bench ? " " + r.bench : ""}`, X[0] + 4, y + 4,
+        { width: X[6] - X[0] - 8, align: "center", lineBreak: false, ellipsis: true });
+      y += H;
+    }
+    if (y + H > 800) newPage();
+    grid(y, H); [r.sno, r.caseNo, r.stage, r.district, r.sec, ""].forEach((v, i) => cell(v, i, y)); y += H;
+  }
+  if (!rows.length) doc.font("Helvetica").fontSize(10).text("No Endowments cases in the cause list.", X[0], y + 10);
+  doc.end();
+}
+
 // after the sheet for ROLE was rewritten from out/sheet_ROLE.json, remember what it now shows
 function confirm(role) {
   fs.mkdirSync(STATE, { recursive: true });
@@ -356,5 +437,15 @@ else if (cmd === "confirm" && a1) confirm(a1.toUpperCase());
 else if (cmd === "excel-seen" && a1 && a2) { writeJson(path.join(STATE, "excel.json"), { id: a1, modifiedTime: a2 }, true); console.log("excel recorded"); }
 else if (cmd === "excel-last") console.log(JSON.stringify(readJson(path.join(STATE, "excel.json"), {})));
 else if (cmd === "causelist" && a1 && a2) causelist(a1, a2).catch(e => { console.error(e.stack || e); process.exit(1); });
+else if (cmd === "attach-ready") {   // after build: add the Gmail file reference (sha256:<hex>:<absolute path>) to the e-mails
+  for (const role of Object.keys(ROLES)) {
+    const f = path.join(OUT, `email_${role}.json`), em = readJson(f, null);
+    if (!em || !em.attachment) continue;
+    const buf = fs.readFileSync(em.attachment.path), hex = require("crypto").createHash("sha256").update(buf).digest("hex");
+    em.attachments = [{ filename: em.attachment.filename, mimeType: "application/pdf", content: `sha256:${hex}:${em.attachment.path}` }];
+    em.attachmentBase64File = em.attachment.path; delete em.attachment;
+    writeJson(f, em); console.log(`${role}: ${em.attachments[0].filename} (${buf.length} bytes) ${em.attachments[0].content}`);
+  }
+}
 else if (cmd === "build") { const i = process.argv.indexOf("--excel"); build(i > 0 ? process.argv[i + 1] : null); }
 else { console.error("usage: sync.js ingest ROLE FILE | forms ROLE FILE | build [--excel FILE] | causelist PDF EXCEL | confirm ROLE | excel-seen ID MODIFIED | excel-last"); process.exit(1); }
