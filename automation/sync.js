@@ -228,16 +228,16 @@ function build(excel) {
   };
   summary.causeListDay = clDay > today ? clDay : "";
   summary.onCauseList = clDay > today ? [...cases.values()].filter(c => (c.cl || []).includes(clDay)).length : 0;
-  // the cause-list PDF (same cases as the e-mails, TTD left out) for ALO-1 and ALO-2
+  // the cause-list Word file (same cases as the e-mails, TTD left out) for ALO-1 and ALO-2
   const clRows = readJson(path.join(IN, "causelist_rows.json"), null);
   let attach = null;
   if (clRows && clRows.date === nextDay) {
-    const name = `Endowments_Cause_List_${dmy(nextDay).replace(/\//g, ".")}.pdf`, file = path.join(OUT, name);
+    const name = `Endowments_Cause_List_${dmy(nextDay).replace(/\//g, ".")}.docx`, file = path.join(OUT, name);
     const withSec = clRows.rows.map(r => { const c = cases.get(E.keyOf(r.caseNo.replace("/", " "))) || {};
       return r.sec || !c.s ? r : { ...r, sec: `${String(c.s).toUpperCase()}(SEC)` }; });   // section from the app if the list has none
-    causeListPdf(file, nextDay, withSec.filter(r => !/TTD/i.test(r.sec)));
-    attach = { filename: name, mimeType: "application/pdf", path: file };
-    summary.pdf = { file: name, rows: clRows.rows.length };
+    causeListDocx(file, nextDay, withSec.filter(r => !/TTD/i.test(r.sec)));
+    attach = { filename: name, mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", path: file };
+    summary.causeListFile = { file: name, rows: clRows.rows.length };
   }
   for (const [role, R] of Object.entries(ROLES)) {
     const cur = readJson(path.join(IN, `${role}_sheet.json`), {});
@@ -360,7 +360,7 @@ async function causelist(pdfFile, excelFile) {
   console.log(JSON.stringify(res, null, 1));
 }
 
-/* ---------- the "ENDOWMENTS CAUSE LIST dd.mm.yyyy" PDF for ALO-1 / ALO-2 ---------- */
+/* ---------- the "ENDOWMENTS CAUSE LIST dd.mm.yyyy" Word file for ALO-1 / ALO-2 ---------- */
 // bench of every item: the judges named under the "COURT NO. x" heading in force when the item appears
 function saveListRows(pages, cl, report) {
   const bench = new Map();
@@ -388,39 +388,54 @@ function saveListRows(pages, cl, report) {
   writeJson(path.join(IN, "causelist_rows.json"), { date: cl.date, rows }, true);
 }
 
-function causeListPdf(file, date, rows) {
-  const PDFDocument = require("pdfkit");
-  const doc = new PDFDocument({ size: "A4", margins: { top: 40, left: 40, right: 40, bottom: 5 }, info: { Title: `Endowments Cause List ${dmy(date).replace(/\//g, ".")}` } });
-  doc.pipe(fs.createWriteStream(file));
-  const X = [40, 76, 160, 262, 356, 430, 555], H = 15.5, title = `ENDOWMENTS CAUSE LIST ${dmy(date).replace(/\//g, ".")}`;
-  const cols = ["ITEM", "CASE NO", "CASE STAGE", "DISTRICT", "SECTION", "REMARKS"];
-  let y = 0, page = 0;
-  const grid = (yy, h, spans) => { doc.lineWidth(0.5).rect(X[0], yy, X[6] - X[0], h).stroke();
-    if (!spans) for (let i = 1; i < 6; i++) doc.moveTo(X[i], yy).lineTo(X[i], yy + h).stroke(); };
-  const cell = (txt, i, yy, bold) => doc.font(bold ? "Helvetica-Bold" : "Helvetica").fontSize(8.5)
-    .text(txt, X[i] + 2, yy + 4, { width: X[i + 1] - X[i] - 4, align: "center", lineBreak: false, ellipsis: true });
-  const newPage = () => {
-    if (page) doc.addPage();
-    page++;
-    doc.font("Helvetica-Bold").fontSize(14).text(title, X[0], 42, { width: X[6] - X[0], align: "center" });
-    y = 66; grid(y, H); cols.forEach((c, i) => cell(c, i, y, true)); y += H;
-    doc.font("Helvetica").fontSize(8).text(`Page ${page}`, X[0], 812, { width: X[6] - X[0], align: "right" });
-  };
-  newPage();
+// Word (.docx) cause list in the layout of the Legal Cell list: title, header row, court headings, then
+// ITEM | CASE NO | CASE STAGE | DISTRICT | SECTION | REMARKS (REMARKS left blank for the officers)
+function causeListDocx(file, date, rows) {
+  const x = t => String(t || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const W = [800, 2000, 1800, 1900, 1200, 2766];
+  const run = (t, bold, size) => `<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>${bold ? "<w:b/>" : ""}<w:sz w:val="${size || 18}"/></w:rPr><w:t xml:space="preserve">${x(t)}</w:t></w:r>`;
+  const para = (t, bold, size) => `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="20" w:after="20"/></w:pPr>${run(t, bold, size)}</w:p>`;
+  const cell = (t, w, bold, extra) => `<w:tc><w:tcPr><w:tcW w:w="${w}" w:type="dxa"/>${extra || ""}<w:vAlign w:val="center"/></w:tcPr>${para(t, bold)}</w:tc>`;
+  const tr = (cells, head) => `<w:tr><w:trPr><w:cantSplit/>${head ? "<w:tblHeader/>" : ""}</w:trPr>${cells}</w:tr>`;
+  const b = '<w:top w:val="single" w:sz="4" w:color="000000"/><w:left w:val="single" w:sz="4" w:color="000000"/><w:bottom w:val="single" w:sz="4" w:color="000000"/><w:right w:val="single" w:sz="4" w:color="000000"/><w:insideH w:val="single" w:sz="4" w:color="000000"/><w:insideV w:val="single" w:sz="4" w:color="000000"/>';
+  const shade = '<w:shd w:val="clear" w:color="auto" w:fill="D9D9D9"/>';
+  let body = tr(["ITEM", "CASE NO", "CASE STAGE", "DISTRICT", "SECTION", "REMARKS"].map((c, i) => cell(c, W[i], true, shade)).join(""), true);
   let court = null;
   for (const r of rows) {
-    if (r.court !== court) {
-      if (y + 2 * H > 800) newPage();
-      court = r.court; grid(y, H, true);
-      doc.font("Helvetica-Bold").fontSize(8.5).text(`COURT NO : ${r.court}${r.bench ? " " + r.bench : ""}`, X[0] + 4, y + 4,
-        { width: X[6] - X[0] - 8, align: "center", lineBreak: false, ellipsis: true });
-      y += H;
-    }
-    if (y + H > 800) newPage();
-    grid(y, H); [r.sno, r.caseNo, r.stage, r.district, r.sec, ""].forEach((v, i) => cell(v, i, y)); y += H;
+    if (r.court !== court) { court = r.court;
+      body += tr(cell(`COURT NO : ${r.court}${r.bench ? " " + r.bench : ""}`, W.reduce((p, q) => p + q, 0), true, '<w:gridSpan w:val="6"/>' + shade)); }
+    body += tr([r.sno, r.caseNo, r.stage, r.district, r.sec, ""].map((v, i) => cell(v, W[i])).join(""));
   }
-  if (!rows.length) doc.font("Helvetica").fontSize(10).text("No Endowments cases in the cause list.", X[0], y + 10);
-  doc.end();
+  const table = `<w:tbl><w:tblPr><w:tblW w:w="${W.reduce((p, q) => p + q, 0)}" w:type="dxa"/><w:jc w:val="center"/><w:tblBorders>${b}</w:tblBorders><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>${W.map(w => `<w:gridCol w:w="${w}"/>`).join("")}</w:tblGrid>${body}</w:tbl>`;
+  const doc = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>`
+    + para(`ENDOWMENTS CAUSE LIST ${dmy(date).replace(/\//g, ".")}`, true, 28)
+    + (rows.length ? table + para(`Total cases: ${rows.length}`, false, 18) : para("No Endowments cases in the cause list.", false, 20))
+    + `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720" w:header="360" w:footer="360" w:gutter="0"/></w:sectPr></w:body></w:document>`;
+  const files = [
+    ["[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`],
+    ["_rels/.rels", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`],
+    ["word/document.xml", doc]];
+  fs.writeFileSync(file, zipStore(files));
+}
+
+// minimal ZIP writer (deflate) – enough for a .docx, no extra npm package
+function zipStore(files) {
+  const zlib = require("zlib"), crcTable = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+  const crc32 = buf => { let c = 0xFFFFFFFF; for (const byte of buf) c = crcTable[(c ^ byte) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+  const local = [], central = []; let offset = 0;
+  for (const [name, text] of files) {
+    const data = Buffer.from(text, "utf8"), comp = zlib.deflateRawSync(data), nameBuf = Buffer.from(name), crc = crc32(data);
+    const h = Buffer.alloc(30); h.writeUInt32LE(0x04034b50, 0); h.writeUInt16LE(20, 4); h.writeUInt16LE(0x0800, 6); h.writeUInt16LE(8, 8);
+    h.writeUInt16LE(0, 10); h.writeUInt16LE(0x21, 12); h.writeUInt32LE(crc, 14); h.writeUInt32LE(comp.length, 18); h.writeUInt32LE(data.length, 22);
+    h.writeUInt16LE(nameBuf.length, 26); h.writeUInt16LE(0, 28);
+    const c = Buffer.alloc(46); c.writeUInt32LE(0x02014b50, 0); c.writeUInt16LE(20, 4); c.writeUInt16LE(20, 6); c.writeUInt16LE(0x0800, 8); c.writeUInt16LE(8, 10);
+    c.writeUInt16LE(0, 12); c.writeUInt16LE(0x21, 14); c.writeUInt32LE(crc, 16); c.writeUInt32LE(comp.length, 20); c.writeUInt32LE(data.length, 24);
+    c.writeUInt16LE(nameBuf.length, 28); c.writeUInt32LE(offset, 42);
+    local.push(h, nameBuf, comp); central.push(c, nameBuf); offset += 30 + nameBuf.length + comp.length;
+  }
+  const cd = Buffer.concat(central), end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(files.length, 8); end.writeUInt16LE(files.length, 10); end.writeUInt32LE(cd.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...local, cd, end]);
 }
 
 // after the sheet for ROLE was rewritten from out/sheet_ROLE.json, remember what it now shows
@@ -442,7 +457,7 @@ else if (cmd === "attach-ready") {   // after build: add the Gmail file referenc
     const f = path.join(OUT, `email_${role}.json`), em = readJson(f, null);
     if (!em || !em.attachment) continue;
     const buf = fs.readFileSync(em.attachment.path), hex = require("crypto").createHash("sha256").update(buf).digest("hex");
-    em.attachments = [{ filename: em.attachment.filename, mimeType: "application/pdf", content: `sha256:${hex}:${em.attachment.path}` }];
+    em.attachments = [{ filename: em.attachment.filename, mimeType: em.attachment.mimeType, content: `sha256:${hex}:${em.attachment.path}` }];
     em.attachmentBase64File = em.attachment.path; delete em.attachment;
     writeJson(f, em); console.log(`${role}: ${em.attachments[0].filename} (${buf.length} bytes) ${em.attachments[0].content}`);
   }

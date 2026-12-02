@@ -54,7 +54,7 @@ half-finished change. All times are India time (IST, UTC+5:30): check with `TZ=A
    main moved, `git pull --rebase origin main` and push again once.
 
 8. **E-mails – evening run only.** First run `node automation/sync.js attach-ready` (it adds the
-   cause-list PDF to the ALO-1 and ALO-2 e-mails as a Gmail file reference). Then for each
+   cause-list Word file (.docx) to the ALO-1 and ALO-2 e-mails as a Gmail file reference). Then for each
    `automation/out/email_ROLE.json`, Gmail `send_message` with exactly its `to`, `cc`, `subject`,
    `htmlBody`, `body` and, when present, `attachments` (pass the attachment exactly as written: content
    `sha256:<hex>:<path>`, filename, mimeType). If Gmail refuses that file reference, send the attachment
@@ -64,5 +64,5 @@ half-finished change. All times are India time (IST, UTC+5:30): check with `TZ=A
 
 9. **Report** in Telugu, 3–6 short lines: the cause list added (date, our cases, new cases) or why
    not, Excel used (or "no new Excel"), form responses applied per officer (summary.forms), unknown case numbers (summary.unknown), cases added by ALO-1, hearings
-   tomorrow and in the next 7 days, sheet rows, e-mails sent (with the time) and whether the cause-list PDF was attached, and any problem. If the
+   tomorrow and in the next 7 days, sheet rows, e-mails sent (with the time) and whether the cause-list Word file was attached, and any problem. If the
    newest Excel in the inbox is more than a day old, remind the owner to upload today's.
