@@ -374,7 +374,7 @@
     const status = { ...(old.status || {}) };
     let added = 0, updated = 0;
     const dm = listDate ? listDate.slice(8, 10) + "-" + listDate.slice(5, 7) : "";
-    for (const r of rows) {
+    for (let r of rows) {
       const k = keyOf(r.caseNo); let c = cases.get(k);
       if (!c) { c = { k, n: r.caseNo, ds: [] }; cases.set(k, c); added++; } else updated++;
       const ds = new Set(c.ds); if (listDate) ds.add(listDate); if (r.next) ds.add(r.next);
@@ -382,6 +382,8 @@
       if (r.sec) c.s = r.sec.toUpperCase();
       if (r.district && !c.dist) c.dist = r.district;
       if (r.court) c.ct = `Court ${r.court}` + (r.item ? ` · Item ${r.item}` : "");
+      // no date written but "Nw" in the remark: next date = listing date + N weeks
+      if (!r.next && listDate) { const w = /(\d+)\s*(?:w\b|wk|weeks?\b)/i.exec(r.remark || ""); if (w && r.C !== "C5") { const t = new Date(listDate + "T00:00:00Z"); t.setUTCDate(t.getUTCDate() + 7 * +w[1]); r = { ...r, next: t.toISOString().slice(0, 10) }; ds.add(r.next); c.ds = [...ds].sort(); c.d = c.ds[c.ds.length - 1]; } }
       const st = { ...(status[k] || {}), C: r.C, note: (dm ? dm + ": " : "") + (r.remark || "").trim() };
       if (r.next) st.nd = r.next; else delete st.nd;
       status[k] = st;
